@@ -327,12 +327,12 @@ class NewtonActuatorControl(ArticulationActuatorControl):
         Raises:
             ValueError: If the active solver is not MJWarp or runs CPU MuJoCo (``use_mujoco_cpu=True``).
         """
-        solver = self._articulation._backend_manager.backend.solver
-        if not MjWarpActuatorBridge.is_available(solver):
+        model = self._articulation._backend_manager.backend.model
+        solver = MjWarpActuatorBridge.resolve_solver(self._articulation._backend_manager.backend.solver, model)
+        if solver is None:
             raise ValueError(
                 "BAM actuators require Newton's MJWarp solver (MJWarpSolverCfg with use_mujoco_cpu=False)."
             )
-        model = self._articulation._backend_manager.backend.model
         for actuator, names in self._bam_actuators():
             drive = actuator.drive
             if drive.external_torque is not None:

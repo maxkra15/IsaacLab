@@ -10,6 +10,7 @@ from dataclasses import fields
 import numpy as np
 import pytest
 import torch
+import warp as wp
 from isaaclab_newton.physics import FeatherstoneSolverCfg, MJWarpSolverCfg, NewtonCfg, NewtonSolverCfg
 from isaaclab_newton.physics.mjwarp_actuator_bridge import MjWarpActuatorBridge
 from newton import ModelBuilder
@@ -71,10 +72,25 @@ def pendulum_usd() -> str:
 
 
 @pytest.fixture
-def native_sim(device):
-    """Newton simulation context running the Newton-native actuator path."""
+def native_sim(device, request):
+    """Newton simulation context running native actuators directly or through a coupled rigid owner."""
+    solver_cfg = None
+    if getattr(request, "param", "direct") == "coupled":
+        from isaaclab_contrib.coupling import CouplerEntryCfg, CouplerProxyCfg
+
+        solver_cfg = CouplerProxyCfg(
+            entries=[
+                CouplerEntryCfg(
+                    name="rigid",
+                    solver_cfg=MJWarpSolverCfg(
+                        njmax=20, nconmax=20, ls_iterations=20, integrator="implicitfast", impratio=1
+                    ),
+                    bodies=[".*"],
+                )
+            ]
+        )
     with build_simulation_context(
-        device=device, gravity_enabled=True, add_ground_plane=False, sim_cfg=_make_sim_cfg(device)
+        device=device, gravity_enabled=True, add_ground_plane=False, sim_cfg=_make_sim_cfg(device, solver_cfg)
     ) as sim_ctx:
         sim_ctx._app_control_on_stop_handle = None  # noqa: SLF001
         yield sim_ctx
@@ -126,18 +142,20 @@ def _spawn_branching(sim, actuators: dict[str, BamActuatorCfg]) -> Articulation:
 
 
 @pytest.mark.parametrize(
-    "device,decimation",
+    "device,decimation,native_sim",
     [
-        (device, decimation)
+        (device, decimation, "direct")
         for device in test_devices()
         for decimation in ((1, 2) if device.startswith("cuda") else (1,))
-    ],
+    ]
+    + [(device, 1, "coupled") for device in test_devices(DeviceScope.CPU)],
+    indirect=["native_sim"],
 )
 def test_native_pendulum_matches_recorded_trajectory(native_sim, device, pendulum_usd, decimation):
     """Replay command reversals, settling and per-environment friction changes.
 
     On CUDA the friction scales change after graph capture, so live parameter updates are
-    exercised with both state-buffer parities.
+    exercised with both state-buffer parities. The coupled case also checks applied body loads.
     """
     (robot,) = _spawn_pendulums(native_sim, pendulum_usd, {"Robot": _make_cfg()})
     drive = robot.actuators["servo"].drive
@@ -176,6 +194,42 @@ def test_native_pendulum_matches_recorded_trajectory(native_sim, device, pendulu
             np.testing.assert_allclose(
                 np.stack(values), golden[name][decimation - 1 :: decimation], atol=2e-5, rtol=2e-4, err_msg=name
             )
+
+    backend = native_sim.backend_manager.backend
+    if not isinstance(backend.solver, SolverMuJoCo):
+        solver = MjWarpActuatorBridge.resolve_solver(backend.solver, backend.model)
+        actuator = robot.actuators["servo"]
+        bridge = MjWarpActuatorBridge(solver, backend.model, actuator.indices, device)
+        load = wp.zeros(actuator.num_actuators, dtype=float, device=device)
+        bridge.gather_external_torque(load)
+        unloaded = load.numpy().copy()
+
+        # A hinge sees the moment of a COM force plus the applied body couple.
+        # Different world loads exercise the coupled owner's DOF mapping.
+        mj_model, mj_data = solver.mjw_model, solver.mjw_data
+        dof_map = solver.mjc_dof_to_newton_dof.numpy()
+        dof_joints = mj_model.dof_jntid.numpy()
+        joint_bodies = mj_model.jnt_bodyid.numpy()
+        axes, anchors, centers = mj_data.xaxis.numpy(), mj_data.xanchor.numpy(), mj_data.xipos.numpy()
+        wrenches = np.zeros(mj_data.xfrc_applied.shape + (6,), dtype=np.float32)
+        expected = np.zeros(actuator.num_actuators)
+        for slot, newton_dof in enumerate(actuator.indices.numpy()):
+            world, dof = np.argwhere(dof_map == newton_dof)[0]
+            joint = dof_joints[dof]
+            body = joint_bodies[joint]
+            axis = axes[world, joint]
+            force = np.array((0.3, -0.2, 0.7)) * (slot + 1)
+            torque = axis * (0.11 + 0.07 * slot)
+            wrenches[world, body] = np.concatenate((force, torque))
+            expected[slot] = axis @ (torque + np.cross(centers[world, body] - anchors[world, joint], force))
+        assert np.all(np.abs(expected) > 0.01)
+        mj_data.xfrc_applied.assign(wrenches)
+        for _ in range(2):
+            bridge.gather_external_torque(load)
+            np.testing.assert_allclose(load.numpy() - unloaded, expected, atol=1e-6, rtol=1e-5)
+        mj_data.xfrc_applied.zero_()
+        bridge.gather_external_torque(load)
+        np.testing.assert_allclose(load.numpy(), unloaded, atol=1e-6, rtol=1e-5)
 
 
 @pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))

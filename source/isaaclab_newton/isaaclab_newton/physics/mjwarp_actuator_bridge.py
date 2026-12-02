@@ -22,10 +22,12 @@ from __future__ import annotations
 from typing import ClassVar
 
 import mujoco
+import mujoco_warp
 import numpy as np
 import warp as wp
 from newton import Model
 from newton.solvers import SolverBase, SolverMuJoCo
+from newton.solvers.experimental.coupled import SolverCoupled
 
 from .mjwarp_actuator_bridge_kernels import (
     gather_external_torque_kernel,
@@ -53,6 +55,36 @@ class MjWarpActuatorBridge:
         model, which the bridge neither writes nor reads.
         """
         return isinstance(solver, SolverMuJoCo) and not solver.use_mujoco_cpu
+
+    @classmethod
+    def resolve_solver(cls, solver: SolverBase | None, model: Model) -> SolverMuJoCo | None:
+        """Find a direct MJWarp solver or its unique coupled entry with unchanged joint coordinates.
+
+        BAM drives address the parent model's DOFs. A coupled entry is supported only when it
+        retains every joint in the same order, with identical world and DOF offsets. Compact or
+        reordered joint views need a mapped bridge and are rejected before any friction writes.
+        """
+        if cls.is_available(solver):
+            return solver
+        if not isinstance(solver, SolverCoupled):
+            return None
+        candidates = [solver.solver(name) for name in solver.entry_names() if cls.is_available(solver.solver(name))]
+        matches = [
+            child
+            for child in candidates
+            if child.model.joint_dof_count == model.joint_dof_count
+            and list(child.model.joint_label) == list(model.joint_label)
+            and np.array_equal(child.model.joint_world.numpy(), model.joint_world.numpy())
+            and np.array_equal(child.model.joint_qd_start.numpy(), model.joint_qd_start.numpy())
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if candidates:
+            raise ValueError(
+                "Coupled BAM actuators require exactly one MJWarp entry retaining all parent-model joints"
+                " in unchanged world and DOF order; compact or reordered joint views are unsupported."
+            )
+        return None
 
     def __init__(self, solver: SolverMuJoCo, model: Model, dof_indices: wp.array, device: str):
         """Bind the bridge to a MuJoCo Warp solver.
@@ -84,6 +116,7 @@ class MjWarpActuatorBridge:
         self._launch_dim = (num_worlds, dof_map.shape[1])
         self._dof_indices = dof_indices
         self._model = model
+        self._body_wrench_load = wp.zeros_like(mjw_data.qfrc_bias)
 
         # Newton DOF -> actuator slot, -1 for DOFs this actuator does not drive.
         slots = np.full(model.joint_dof_count, -1, dtype=np.int32)
@@ -109,12 +142,15 @@ class MjWarpActuatorBridge:
     def gather_external_torque(self, external_torque: wp.array) -> None:
         """Fill *external_torque* with the previous solve's external load per slot.
 
-        Applied body wrenches are not included.
+        Applied body wrenches contribute through their generalized force. The generalized
+        ``qfrc_applied`` channel is excluded because Newton also uses it for motor torques.
 
         Args:
             external_torque: Destination, shape ``(N,)``. Written with
-                ``-qfrc_bias + qfrc_constraint - qfrc_own_friction`` [N.m].
+                ``-qfrc_bias + qfrc_constraint - qfrc_own_friction + J.T @ xfrc_applied`` [N.m].
         """
+        self._body_wrench_load.zero_()
+        mujoco_warp.xfrc_accumulate(self._mjw_model, self._mjw_data, self._body_wrench_load)
         efc = self._mjw_data.efc
         wp.launch(
             gather_external_torque_kernel,
@@ -124,6 +160,7 @@ class MjWarpActuatorBridge:
                 self._newton_dof_to_slot,
                 self._mjw_data.qfrc_bias,
                 self._mjw_data.qfrc_constraint,
+                self._body_wrench_load,
                 efc.type,
                 efc.id,
                 efc.force,

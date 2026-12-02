@@ -37,6 +37,7 @@ def gather_external_torque_kernel(
     newton_dof_to_slot: wp.array[wp.int32],
     qfrc_bias: wp.array2d[float],
     qfrc_constraint: wp.array2d[float],
+    body_wrench_load: wp.array2d[float],
     efc_type: wp.array2d[wp.int32],
     efc_id: wp.array2d[wp.int32],
     efc_force: wp.array2d[float],
@@ -49,7 +50,8 @@ def gather_external_torque_kernel(
     The load the gearbox works against is the gravity/Coriolis bias plus the constraint
     forces, **minus** the DOF-friction constraint the actuator itself injected on the previous
     solve: leaving it in would make the load-dependent friction terms feed back on themselves.
-    Applied body wrenches and other externally applied force channels are not included.
+    Applied body wrenches contribute their projected generalized load. The generalized applied
+    force channel is excluded because it also carries Newton's explicit motor torques.
     """
     world, mjc_dof = wp.tid()
     newton_dof = mjc_dof_to_newton_dof[world, mjc_dof]
@@ -62,7 +64,9 @@ def gather_external_torque_kernel(
     for row in range(nefc[world]):
         if efc_type[world, row] == friction_constraint_type and efc_id[world, row] == mjc_dof:
             own_friction += efc_force[world, row]
-    external_torque[slot] = -qfrc_bias[world, mjc_dof] + qfrc_constraint[world, mjc_dof] - own_friction
+    external_torque[slot] = (
+        -qfrc_bias[world, mjc_dof] + qfrc_constraint[world, mjc_dof] - own_friction + body_wrench_load[world, mjc_dof]
+    )
 
 
 @wp.kernel(enable_backward=False)
