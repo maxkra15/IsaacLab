@@ -22,7 +22,9 @@ from isaaclab_newton.physics import (
     FeatherstoneSolverCfg,
     KaminoPADMMSolverCfg,
     MJWarpSolverCfg,
+    MPMSleepingCfg,
     MPMSolverCfg,
+    MPMWorkingSetCfg,
     NewtonBackend,
     NewtonBackendCfg,
     NewtonBuilderCfg,
@@ -34,6 +36,8 @@ from isaaclab_newton.physics import (
     NewtonSolverCfg,
     VBDSolverCfg,
     XPBDSolverCfg,
+    configure_mpm_sleeping,
+    configure_mpm_working_set,
     create_builder,
     newton_backend,
 )
@@ -76,6 +80,65 @@ def test_newton_shape_cfg_defaults_match_newton():
 def test_collision_cfg_leaves_max_triangle_pairs_to_newton():
     """The default must not override Newton's estimate, which grows with the world count."""
     assert NewtonCollisionPipelineCfg().to_pipeline_args()["max_triangle_pairs"] is None
+
+
+@pytest.fixture(scope="module")
+def mpm_runtime_manager():
+    """A small native CPU solver for runtime-configuration lifecycle checks."""
+    cfg = NewtonCfg(
+        solver_cfg=MPMSolverCfg(
+            grid_type="fixed", voxel_size=0.05, max_active_cell_count=128, max_iterations=1, warmstart_mode="none"
+        ),
+        use_cuda_graph=False,
+    )
+    builder = create_builder(cfg)
+    builder.add_particle(pos=(0.025, 0.025, 0.025), vel=(0.0, 0.0, 0.0), mass=0.01, radius=0.01)
+    manager = NewtonManager(cfg)
+    manager.backend = NewtonBackend(NewtonBackendCfg(physics_cfg=cfg, device="cpu"), builder, dt=0.005)
+    manager.backend.init_solver()
+    yield manager
+    manager.backend.close()
+
+
+@pytest.mark.parametrize(
+    ("configure", "cfg", "native_method"),
+    [
+        (configure_mpm_sleeping, MPMSleepingCfg(), "set_particle_sleeping"),
+        (configure_mpm_working_set, MPMWorkingSetCfg(particle_capacity=1), "set_particle_working_set"),
+    ],
+)
+def test_mpm_runtime_configuration_opt_out_compatibility_and_graph_lifetime(
+    mpm_runtime_manager, monkeypatch, configure, cfg, native_method
+):
+    """Opt-out keeps replay intact; explicit reconfiguration drops it before native buffers can change."""
+    manager = mpm_runtime_manager
+    backend = manager.backend
+    graph = object()
+    backend.graph = graph
+    configure(manager, None)
+    assert backend.graph is graph
+    initial_positions = backend.state_0.particle_q.numpy().copy()
+
+    native_setter = getattr(SolverImplicitMPM, native_method, None)
+    with monkeypatch.context() as stock_runtime:
+        stock_runtime.delattr(SolverImplicitMPM, native_method, raising=False)
+        with pytest.raises(RuntimeError, match=native_method):
+            configure(manager, cfg)
+        assert backend.graph is graph
+
+    if native_setter is not None:
+
+        def check_graph_before_native_setter(self, *args, **kwargs):
+            assert backend.graph is None
+            return native_setter(self, *args, **kwargs)
+
+        monkeypatch.setattr(SolverImplicitMPM, native_method, check_graph_before_native_setter)
+        # The real native setter rejects CPU execution after the adapter has
+        # released the graph. This also exercises the optional source runtime.
+        with pytest.raises(ValueError, match="CUDA"):
+            configure(manager, cfg)
+        assert backend.graph is None
+    np.testing.assert_array_equal(backend.state_0.particle_q.numpy(), initial_positions)
 
 
 def test_reset_lets_consumers_bind_each_new_backend_before_the_solver_exists(monkeypatch):
