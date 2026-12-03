@@ -1,0 +1,81 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Contracts for externally specified sand-shaping goals."""
+
+import math
+
+import pytest
+import torch
+
+from isaaclab_tasks.contrib.franka_sand_shaping.goals import (
+    heightmap_cell_centers,
+    sample_achieved_displacements,
+    sample_achieved_patterns,
+    surface_displacement_from_strokes,
+)
+
+pytestmark = pytest.mark.kitless
+
+
+def test_closed_berm_preserves_open_center_and_balances_cut():
+    """An asymmetric pair must retain both features without creating material."""
+    cells = heightmap_cell_centers((0.37, 0.72), (-0.17, 0.17), (16, 20), device="cpu")
+    cut = [(0.435, -0.056), (0.610, -0.056), (0.525, -0.056), (0.525, -0.135)]
+    fill_center = torch.tensor((0.548, 0.083))
+    angles = torch.linspace(0.0, math.tau, 33)
+    fill = fill_center + torch.stack((0.051 * angles.cos(), 0.047 * angles.sin()), dim=-1)
+
+    target = surface_displacement_from_strokes(cells, cut, fill, 0.012, cut_radius=0.034, fill_radius=0.029)
+
+    assert target.shape == (16, 20)
+    assert target.min() < -0.004 and target.max() > 0.004
+    radius = (cells - fill_center).norm(dim=-1)
+    assert torch.count_nonzero(target[radius < 0.014]) == 0
+    assert torch.count_nonzero(target[(radius > 0.038) & (radius < 0.060)] > 0.002) >= 8
+    assert target.sum().abs() < 1.0e-7
+
+
+def test_achieved_strokes_preserve_metric_separation_and_fit_both_work_areas():
+    """A rectangular pixel grid must not stretch rotated pushes or overlap composite strokes."""
+    cells = heightmap_cell_centers((0.37, 0.72), (-0.2, 0.2), (24, 40), device="cpu")
+    dx, dy = (cells - torch.tensor([0.54, 0.0])).unbind(dim=-1)
+    cut = (1 - ((dx + 0.030) / 0.023).square() - (dy / 0.033).square()).clamp_min(0)
+    fill = (1 - ((dx - 0.030) / 0.023).square() - (dy / 0.033).square()).clamp_min(0)
+    stroke = 0.012 * (fill - cut)
+    levels = torch.tensor([0] + [3] * 64)
+    goals, paired = sample_achieved_displacements(
+        cells, stroke[None], levels, generator=torch.Generator().manual_seed(12)
+    )
+    assert torch.equal(goals[0], stroke)
+    assert 0 < paired.sum() < len(goals) - 1
+    # Every completed two-stroke target must exhibit both signed lobes in each region.
+    halves = list(goals[paired].split(len(cells) // 2, dim=1))
+    halves += [goals[~paired]]
+    for values, grid in zip(halves, (*cells.chunk(2), cells), strict=True):
+        signed = torch.stack(((-values).clamp_min(0), values.clamp_min(0)), dim=1)
+        assert (signed.amax(dim=(2, 3)) > 0.006).all()
+        means = (signed[..., None] * grid).sum((2, 3)) / signed.sum((2, 3))[..., None]
+        separation = (means[:, 1] - means[:, 0]).norm(dim=-1)
+        assert (separation - 0.060).abs().max() < 0.004
+    assert not goals[:, [0, -1]].any()
+    assert not goals[:, :, [0, -1]].any()
+
+
+def test_staged_goals_preserve_previous_work_and_remain_reachable():
+    """A new stage must add both signs of work without erasing a separated earlier stroke."""
+    cells = heightmap_cell_centers((0.24, 0.80), (-0.35, 0.35), (28, 32), device="cpu")
+    first = torch.zeros(28, 32)
+    first[6:9, 6:9] = -0.014
+    first[6:9, 9:12] = 0.012
+    second = first.roll(11, dims=0)
+    library = torch.stack((first, first + second))[None]
+    reachable = cells.norm(dim=-1) <= 0.78
+    goals = sample_achieved_patterns(cells, library, 64, reachable, generator=torch.Generator().manual_seed(37))
+    assert len(torch.unique(goals.flatten(1), dim=0)) > 32
+    assert not (goals[..., ~reachable] != 0).any()
+    increment = goals[:, 1] - goals[:, 0]
+    assert (increment.amin(dim=(1, 2)) < -0.002).all() and (increment.amax(dim=(1, 2)) > 0.002).all()
+    assert increment[goals[:, 0].abs() > 0.003].abs().max() < 0.002
