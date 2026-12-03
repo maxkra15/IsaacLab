@@ -251,6 +251,7 @@ class NewtonViewerGL(ViewerGL):
         backend = self._metadata.get("physics_backend", "Unknown")
         self._backend_display = _BACKEND_DISPLAY_NAMES.get(backend, backend)
         self.particle_color: tuple[float, float, float] | None = None
+        self.authored_particle_colors: wp.array | None = None
         self._particle_color_buffer: wp.array | None = None
         self._particle_color_buffer_value: tuple[float, float, float] | None = None
         self._mpm_particle_flags_cache_key: tuple[int, int, int] | None = None
@@ -760,7 +761,9 @@ class NewtonViewerGL(ViewerGL):
 
         colors = None
         if self.model_changed and self.particle_color is None:
-            colors = wp.full(shape=len(state.particle_q), value=wp.vec3(0.7, 0.6, 0.4), device=self.device)
+            colors = self.authored_particle_colors
+            if colors is None:
+                colors = wp.full(shape=len(state.particle_q), value=wp.vec3(0.7, 0.6, 0.4), device=self.device)
 
         self.log_points(
             name="/model/particles",
@@ -1721,7 +1724,7 @@ class NewtonGLVisualizer(NewtonVisualizerBase):
             )
 
         self._picking_enabled = self.cfg.backend.enable_picking and picking_supported and not self._runtime_headless
-        self._viewer.set_model(self.backend.model)
+        self._bind_viewer_model()
         self._geometry_change_version = self.backend.geometry_change_version
         if self._picking_enabled:
             # Keep Newton's public force path scoped to picking for this integration.
@@ -2089,7 +2092,7 @@ class NewtonGLVisualizer(NewtonVisualizerBase):
             return
         self.backend = backend
         self._transform_mapping = self._sim.get_scene_data_provider().create_mapping(list(backend.model.body_label))
-        self._viewer.set_model(self.backend.model)
+        self._bind_viewer_model()
         self._geometry_change_version = self.backend.geometry_change_version
         self._viewer.register_ui_callback(self._viewer._render_training_controls, position="side")
         self._viewer._view_controls = self._draw_streaming_view_controls
@@ -2302,6 +2305,57 @@ class NewtonGLVisualizer(NewtonVisualizerBase):
                 else:
                     for i, v in enumerate(values):
                         self._viewer.log_scalar(f"{source.manager_name}/{term_name}[{i}]", v)
+
+    def _bind_viewer_model(self) -> None:
+        """Bind geometry and resolve authored colors in the new model's particle order."""
+        model = self.backend.model
+        self._viewer.set_model(model)
+        self._viewer.authored_particle_colors = None
+        if (
+            getattr(model, "mpm", None) is not None
+            and self.cfg.backend.particle_color is None
+            and self._viewer._all_mpm_particles_active()
+        ):
+            self._viewer.authored_particle_colors = self._read_particle_colors()
+
+    def _read_particle_colors(self) -> wp.array | None:
+        """Map per-vertex USD display colors into the canonical Newton point order once at bind."""
+        from pxr import UsdGeom
+
+        from isaaclab.sim.utils import resolve_matching_prims_from_source
+
+        colors = None
+        palettes = {}
+        data = self._sim.get_scene_data_provider().backend
+        for source, ranges in data.get_geometry_batches():
+            if source._cls is not SceneDataFormat.Points:
+                continue
+            for path, (start, count) in ranges.items():
+                points = UsdGeom.Points.Get(self._sim.stage, path)
+                if not points:
+                    # Physics-only replicas may share an authored USD prototype.
+                    matches = resolve_matching_prims_from_source(path, raise_if_no_matches=False)
+                    if not matches:
+                        continue
+                    points = UsdGeom.Points(matches[0][0])
+                    if not points:
+                        continue
+                key = points.GetPath()
+                if key not in palettes:
+                    color = points.GetDisplayColorPrimvar()
+                    palettes[key] = (
+                        color.ComputeFlattened()
+                        if color and color.GetInterpolation() == UsdGeom.Tokens.vertex
+                        else None
+                    )
+                values = palettes[key]
+                if values is None or len(values) != count:
+                    continue
+                if colors is None:
+                    colors = np.empty((self.backend.model.particle_count, 3), dtype=np.float32)
+                    colors[:] = (0.7, 0.6, 0.4)
+                colors[start : start + count] = np.asarray(values)
+        return wp.array(colors, dtype=wp.vec3, device=self.backend.device) if colors is not None else None
 
     def _configure_viewer(self) -> None:
         """Apply model overlays and GL appearance after binding a model."""

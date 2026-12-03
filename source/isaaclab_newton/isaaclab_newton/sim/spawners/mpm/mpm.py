@@ -96,7 +96,27 @@ def spawn_mpm_particles(
         visual_points.CreatePointsAttr(points.GetPointsAttr().Get())
         visual_points.CreateWidthsAttr(points.GetWidthsAttr().Get())
         visual_points.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
-        visual_points.CreateDisplayColorAttr([Gf.Vec3f(*(float(value) for value in cfg.visual_color))])
+        if cfg.visual_height_palette is None:
+            visual_points.CreateDisplayColorAttr([Gf.Vec3f(*(float(value) for value in cfg.visual_color))])
+        else:
+            palette = np.asarray(cfg.visual_height_palette, dtype=np.float32)
+            if (
+                palette.ndim != 2
+                or palette.shape[1] != 3
+                or len(palette) < 2
+                or not np.all((palette >= 0) & (palette <= 1))
+            ):
+                raise ValueError("visual_height_palette requires at least two RGB stops in [0, 1].")
+            heights = positions[:, 2]
+            bins = np.linspace(0, len(palette) - 1, 256)
+            colors = np.column_stack([np.interp(bins, np.arange(len(palette)), channel) for channel in palette.T])
+            span = np.ptp(heights)
+            indices = np.zeros(len(heights), dtype=np.int32)
+            if span > 0:
+                indices = np.rint((heights - heights.min()) * (255.0 / span)).astype(np.int32)
+            color = visual_points.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex)
+            color.Set(Vt.Vec3fArray.FromNumpy(colors.astype(np.float32)))
+            color.SetIndices(Vt.IntArray.FromNumpy(indices))
         visual_points.GetPrim().CreateAttribute("isaaclab:pointsUpdateFrequency", Sdf.ValueTypeNames.Int).Set(
             cfg.visual_update_frequency
         )

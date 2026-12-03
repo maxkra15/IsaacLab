@@ -81,6 +81,9 @@ class MPMParticleSpawnerCfg(SpawnerCfg):
     visual_color: Sequence[float] = (0.7, 0.6, 0.4)
     """RGB display color for particle visualization."""
 
+    visual_height_palette: Sequence[tuple[float, float, float]] | None = None
+    """RGB stops from the lowest to the highest emitted point. Each particle retains its initial color."""
+
     visual_material: VisualMaterialCfg | None = None
     """Optional visual-material spawner configuration bound to each particle cloud."""
 

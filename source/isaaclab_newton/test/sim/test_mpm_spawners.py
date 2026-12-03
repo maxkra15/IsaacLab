@@ -101,13 +101,25 @@ def test_mpm_grid_authors_explicit_particles(stage, visible):
         particle_placement="cell_center",
         jitter=0.0,
         visible=visible,
+        visual_height_palette=((0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
     )
     cfg.func("/World/Media", cfg)
 
     points = UsdGeom.Points(stage.GetPrimAtPath("/World/Media/geometry/points"))
-    assert len(points.GetPointsAttr().Get()) == 8
-    assert len(points.GetPrim().GetAttribute("physics:masses").Get()) == 8
+    positions = np.asarray(points.GetPointsAttr().Get())
+    assert len(positions) == 8
+    assert (
+        len(points.GetPrim().GetAttribute("physics:masses").Get())
+        == len(points.GetWidthsAttr().Get())
+        == len(positions)
+    )
     assert bool(stage.GetPrimAtPath("/World/Media/Particles")) is visible
+    if visible:
+        visual = UsdGeom.Points(stage.GetPrimAtPath("/World/Media/Particles"))
+        np.testing.assert_array_equal(visual.GetPointsAttr().Get(), positions)
+        colors = np.asarray(visual.GetDisplayColorPrimvar().ComputeFlattened())
+        np.testing.assert_array_equal(colors[:, 0], positions[:, 2] > 0.1)
+        np.testing.assert_array_equal(colors[:, 2], positions[:, 2] < 0.1)
 
 
 def test_mpm_config_imports_do_not_load_pxr():
