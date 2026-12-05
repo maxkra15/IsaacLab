@@ -45,6 +45,16 @@ uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-S
 
 For the throughput ablation, pass the [one-sample reset](https://github.com/maxkra15/IsaacLab/releases/tag/franka-soil-shaping-bed-v1). This profile uses 71,000 slots and an 11,850-particle footprint. It failed to reproduce a raised ridge in the matched diagonal replay. Changing the material distribution can activate additional tiles and requires a capacity check.
 
+For short strokes, the following training overrides keep the same 66,000-particle footprint and reduce the per-tray particle and sparse-grid reserves. The grid capacities specify active cells, leaf nodes, lower nodes and upper nodes, in that order.
+
+```bash
+uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-SandShape-MPM \
+  --num_envs 4 --device cuda:0 --viz none env.flat_state_file="$bed" \
+  env.window_particle_capacity=75000 env.footprint_capacity=66000 'env.sparse_reserve_per_world=[16384,1024,32,16]'
+```
+
+A four-tray SAC run completed physical resets and optimizer updates with these settings. The 180-command reference stroke and a separate 312-command diagonal both retained all 901,320 points through 60 further settling controls. On the diagonal, final height RMS error against full MPM was 1.23 mm with the smaller reserves and 1.20 mm with the default reserves over cells disturbed by more than 2 mm in either simulation. Keep native capacity checking enabled when evaluating broader motions.
+
 Success requires at least a 55% reduction in whole-bed mean absolute height error, tool clearance, and a settled surface. The dense reward is the discounted change in normalized progress. Moving sand away and back cannot increase discounted return over the same interval. An invalid exit or an unsettled or uncleared timeout receives the minimum terminal potential. SAC uses the same discount as the environment. End-of-episode metrics include invalid trials.
 
 Use the evaluation script with the same snapshot, split and case count for each policy and baseline. A zero action holds the commanded joint reference. The actor observes joint tracking error. Use `--controller measured-relative` only for checkpoints collected with `env.integrate_joint_targets=False`. Replace `--control zero` with `--checkpoint path/to/model.pt` for deterministic policy actions. Evaluate both training-family and held-out cases.
