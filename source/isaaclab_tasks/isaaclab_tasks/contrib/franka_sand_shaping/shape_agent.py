@@ -25,6 +25,7 @@ class SoilShapeSAC(SAC):
             raise ValueError("The learner and potential shaping must use the same discount.")
         algorithm = SAC.construct_algorithm(obs, env, cfg, device)
         algorithm._task = env.unwrapped.shape_task
+        algorithm._window = getattr(env.unwrapped, "training_window", None)
         algorithm._last_totals = torch.zeros_like(algorithm._task.episode_totals)
         algorithm._windows = 0
         return algorithm
@@ -43,6 +44,14 @@ class SoilShapeSAC(SAC):
         self._last_totals.copy_(self._task.episode_totals)
         if self.is_multi_gpu:
             torch.distributed.all_reduce(counts)
+        if self._window is not None:
+            peak = self._window.peak_particle_demand
+            if self.is_multi_gpu:
+                global_peak = counts.new_tensor(peak, dtype=torch.int32)
+                torch.distributed.all_reduce(global_peak, op=torch.distributed.ReduceOp.MAX)
+                peak = global_peak.item()
+            stats["MPM/peak_particle_demand"] = peak
+            stats["MPM/particle_capacity"] = self._window.cap
         n, successes, failures, start, end, improvement = counts.tolist()
         stats["Soil/completed_episodes"] = n
         if n:

@@ -25,23 +25,30 @@ checkpoint_args=()
 config_args=()
 case ${MPM_PROFILE:-default} in
     default) ;;
-    compact)
-        [[ $TASK_ID == IsaacContrib-Franka-SandShape-MPM ]] || { echo "The compact profile requires the MPM task." >&2; exit 2; }
-        config_args+=(env.window_particle_capacity=75000 env.footprint_capacity=66000
+    compact|headroom)
+        [[ $TASK_ID == IsaacContrib-Franka-SandShape-MPM ]] || { echo "The $MPM_PROFILE profile requires the MPM task." >&2; exit 2; }
+        slots=75000
+        if [[ $MPM_PROFILE == headroom ]]; then slots=140000; fi
+        config_args+=("env.window_particle_capacity=$slots" env.footprint_capacity=66000
                       'env.sparse_reserve_per_world=[16384,1024,32,16]' env.rigid_contact_nodes_per_tray=16384)
         ;;
     *) echo "Unknown mpm_profile: $MPM_PROFILE" >&2; exit 2 ;;
 esac
 if [[ -n ${CHECKPOINT_URL:-} ]]; then checkpoint_args=(--checkpoint "$work/warm-start.pt" --no-resume_optimizer_state); fi
 if [[ -n ${TRAINING_GOALS_URL:-} ]]; then config_args+=("env.training_goals_file=$work/training-goals.npz"); fi
-if [[ -n ${ACTOR_LR:-} ]]; then
-    rate=$(python3 -c 'import math, sys
-rate = float(sys.argv[1])
-if not (math.isfinite(rate) and rate > 0):
-    sys.exit("actor_lr must be a finite positive number")
-print(repr(rate))' "$ACTOR_LR")
-    config_args+=("agent.algorithm.actor_learning_rate=$rate")
-fi
+add_positive_override() {
+    local key=$1 value=$2 normalized
+    if [[ -z $value ]]; then return; fi
+    normalized=$(python3 -c 'import math, sys
+value = float(sys.argv[2])
+if not (math.isfinite(value) and value > 0):
+    sys.exit(f"{sys.argv[1]} must be a finite positive number")
+print(repr(value))' "$key" "$value")
+    config_args+=("agent.algorithm.$key=$normalized")
+}
+add_positive_override actor_learning_rate "${ACTOR_LR:-}"
+add_positive_override target_entropy_std "${TARGET_ENTROPY_STD:-}"
+add_positive_override init_alpha "${INIT_ALPHA:-}"
 (cd "$RUNTIME_INPUT" && sha256sum -c SHA256SUMS)
 tar -xzf "$RUNTIME_INPUT/runtime.tar.gz"
 git init -q IsaacLab

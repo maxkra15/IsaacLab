@@ -147,6 +147,7 @@ class GpuWindow:
         self._graph_cache = {}
         self.env = env
         self.cap = spec.capacity
+        self.peak_particle_demand = 0
         if env.media.particles_per_object != self.cap:
             raise ValueError(f"Expected a physical pool of {self.cap}, got {env.media.particles_per_object}")
         self.radius = float(env._particle_radius)
@@ -379,6 +380,7 @@ class GpuWindow:
         if rigid_contacts is not None:
             rigid_contacts.check()
         status = wp.to_torch(self._atlas.stats).detach().cpu().numpy()
+        self.peak_particle_demand = int(status[:, 2].max())
         for world, row in enumerate(status):
             code = int(row[0])
             if code:

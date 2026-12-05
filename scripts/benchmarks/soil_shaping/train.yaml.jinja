@@ -41,6 +41,8 @@ workflow:
         TRAINING_GOALS_URL: "{{training_goals_url}}"
         TRAINING_GOALS_SHA256: "{{training_goals_sha256}}"
         ACTOR_LR: "{{actor_lr}}"
+        TARGET_ENTROPY_STD: "{{target_entropy_std}}"
+        INIT_ALPHA: "{{init_alpha}}"
         NUM_ENVS: "{{envs}}"
         ITERATIONS: "{{iterations}}"
         TRAIN_SEED: "{{seed}}"
@@ -65,6 +67,8 @@ default-values:
   training_goals_url: ""
   training_goals_sha256: ""
   actor_lr: ""
+  target_entropy_std: ""
+  init_alpha: ""
   revision: required
   runtime: required
   task: IsaacContrib-Franka-SandShape-MPM
