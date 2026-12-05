@@ -56,6 +56,13 @@ def main():
     with launch_simulation(cfg, {"headless": True, "visualizer": "none"}), gym.make(task, cfg=cfg) as game:
         wrapped = wrap_rsl_rl_env(game, agent)
         env = game.unwrapped
+        mpm_window = None
+        if args.model == "MPM":
+            mpm_window = {
+                "particle_capacity_per_tray": env.cfg.window_particle_capacity,
+                "footprint_budget_per_tray": env.cfg.footprint_capacity,
+                "samples_per_cell_edge": env.cfg.scene.media.spawn.particles_per_cell,
+            }
         actor = None
         if args.control != "zero":
             torch.manual_seed(args.seed)
@@ -121,6 +128,7 @@ def main():
         policy=args.control or args.checkpoint.name,
         checkpoint_sha256=digest,
         flat_state_sha256=bed_digest,
+        mpm_window=mpm_window,
         n=len(rows),
         success_count=sum(r["success"] for r in rows),
         invalid_count=sum(r["invalid"] for r in rows),

@@ -31,6 +31,11 @@ class SoilShapeSAC(SAC):
 
     def update(self):
         losses, stats = super().update()
+        stats["Capture/actor_graphs"] = sum(item.graph is not None for item in self._act_graphs.values())
+        stats["Capture/replay_graph"] = int(
+            self._process_env_step_graph is not None and self._process_env_step_graph.graph is not None
+        )
+        stats["Capture/learner_graphs"] = sum(item.graph is not None for item in self._update_graphs.values())
         self._windows += 1
         if self._windows != 1 and self._windows % 25:
             return losses, stats
@@ -50,11 +55,6 @@ class SoilShapeSAC(SAC):
                     "Soil/relative_improvement": improvement / n,
                 }
             )
-        stats["Capture/actor_graphs"] = sum(item.graph is not None for item in self._act_graphs.values())
-        stats["Capture/replay_graph"] = int(
-            self._process_env_step_graph is not None and self._process_env_step_graph.graph is not None
-        )
-        stats["Capture/learner_graphs"] = sum(item.graph is not None for item in self._update_graphs.values())
         return losses, stats
 
 
