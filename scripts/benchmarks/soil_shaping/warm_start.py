@@ -143,7 +143,7 @@ def collect(game, design):
             (env.surface - (0.05 * obs[-1][:, -2 * pixels : -pixels]).reshape_as(env.surface)).abs().amax((1, 2))
             <= 0.0015
         )
-        & (env._shaper_clearance(tops=env.soil.height) > 0.004)
+        & (env._shaper_clearance(tops=None if hasattr(env, "training_window") else env.soil.height) > 0.004)
         & ((target - reference).abs().mean((1, 2)) > 0.000015)
     )
     x = torch.stack(obs, dim=1)
@@ -172,11 +172,11 @@ def height_basis(env):
     return matrix
 
 
-def fit_phase_policy(actor, x, y, env, updates):
+def fit_phase_policy(actor, x, y, env, updates, *, home_joint=None):
     """Predict absolute joint references from phase and the requested map, then apply observed joint feedback."""
     x, y = x.flatten(0, 1), y.flatten(0, 1)
     c = env.cfg.joint_position_step
-    home = env._initial_arm["joint_position"].flatten()
+    home = (env._initial_arm["joint_position"] if home_joint is None else home_joint).flatten()
     commanded = (x[:, :7] - home) / c + x[:, 14:21]
     absolute_joint = commanded + y
     basis = height_basis(env)
