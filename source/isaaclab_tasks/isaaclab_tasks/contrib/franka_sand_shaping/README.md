@@ -53,7 +53,7 @@ uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-S
   env.window_particle_capacity=75000 env.footprint_capacity=66000 'env.sparse_reserve_per_world=[16384,1024,32,16]'
 ```
 
-A four-tray SAC run completed physical resets and optimizer updates with these settings. The 180-command reference stroke and a separate 312-command diagonal both retained all 901,320 points through 60 further settling controls. On the diagonal, final height RMS error against full MPM was 1.23 mm with the smaller reserves and 1.20 mm with the default reserves over cells disturbed by more than 2 mm in either simulation. Keep native capacity checking enabled when evaluating broader motions.
+For OSMO training, select these same settings with `--set-string mpm_profile=compact` on the soil training template. A four-tray SAC run completed physical resets and optimizer updates with these settings. The 180-command reference stroke and a separate 312-command diagonal both retained all 901,320 points through 60 further settling controls. On the diagonal, final height RMS error against full MPM was 1.23 mm with the smaller reserves and 1.20 mm with the default reserves over cells disturbed by more than 2 mm in either simulation. Keep native capacity checking enabled when evaluating broader motions.
 
 Success requires at least a 55% reduction in whole-bed mean absolute height error, tool clearance, and a settled surface. The dense reward is the discounted change in normalized progress. Moving sand away and back cannot increase discounted return over the same interval. An invalid exit or an unsettled or uncleared timeout receives the minimum terminal potential. SAC uses the same discount as the environment. End-of-episode metrics include invalid trials.
 

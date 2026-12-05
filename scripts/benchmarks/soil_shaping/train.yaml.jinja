@@ -35,6 +35,7 @@ workflow:
         GPUS_PER_NODE: "{{gpus}}"
         LAB_REV: "{{revision}}"
         TASK_ID: "{{task}}"
+        MPM_PROFILE: "{{mpm_profile}}"
         CHECKPOINT_URL: "{{checkpoint_url}}"
         CHECKPOINT_SHA256: "{{checkpoint_sha256}}"
         TRAINING_GOALS_URL: "{{training_goals_url}}"
@@ -67,6 +68,7 @@ default-values:
   revision: required
   runtime: required
   task: IsaacContrib-Franka-SandShape-MPM
+  mpm_profile: default
   platform: ovx-l40
   nodes: 1
   gpus: 1
