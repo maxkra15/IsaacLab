@@ -21,9 +21,9 @@ class FrankaSandStrokeEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     host_bank_file: str | None = None
     """Optional host NPZ of physical reset states paired with the staged goal library."""
     reset_bank_probability = 0.0
-    window_particle_capacity: int = 270_000
+    window_particle_capacity: int | None = 270_000
     """Physical particle slots per tray, including moving material away from the tool."""
-    footprint_capacity: int = 90_000
+    footprint_capacity: int | None = 90_000
     """Approximate particle budget for the square patch surrounding the tool."""
     compact_reset_sources: bool = False
     """Compress stationary regions outside each reset's initial tool footprint."""

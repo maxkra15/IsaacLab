@@ -20,9 +20,9 @@ class FrankaStreamShapeEnvCfg(FrankaSandStrokeEnvCfg):
     """Use attainable short goals and compositional targets with a common finite-horizon objective."""
 
     observation_space = SoilShapeTask.observation_size((28, 32))
-    flat_state_file: str = "datasets/franka_soil_shape/flat_6mm_1ppc.npz"
-    window_particle_capacity = 71_000
-    footprint_capacity = 11_850
+    flat_state_file: str = "datasets/franka_soil_shape/flat_6mm_2ppc.npz"
+    window_particle_capacity = None
+    footprint_capacity = None
     sparse_reserve_per_world = (65_536, 2_048, 128, 64)
     rigid_contact_nodes_per_tray = 16_384
     goal_split: str = "train"

@@ -62,9 +62,15 @@ class StreamedFranka(BoundedFrankaWorkspace):
         if layout.shape != (8,) or not np.isfinite(layout).all() or (layout[-2:] <= 0).any():
             raise ValueError("Expected a tabletop reset with positive voxel size and particles per cell.")
         voxel, ppc = map(float, layout[-2:])
+        # Select tested tile budgets from the reset density. Explicit capacities take precedence.
+        sparse_bed = voxel / ppc > 0.003001
+        if cfg.window_particle_capacity is None:
+            cfg.window_particle_capacity = 71_000 if sparse_bed else 100_000
+        if cfg.footprint_capacity is None:
+            cfg.footprint_capacity = 11_850 if sparse_bed else 66_000
         cfg.scene.media.spawn.particles_per_cell = ppc
         configure_sand_resolution(cfg, voxel)
-        if voxel / ppc > 0.003001 and cfg.initial_site_limit is not None:
+        if sparse_bed and cfg.initial_site_limit is not None:
             cfg.initial_site_limit = min(cfg.initial_site_limit, 4096)
         cfg.scene.env_spacing = 2 * round(1.0 / voxel) * voxel
         material = cfg.scene.media.spawn.material
