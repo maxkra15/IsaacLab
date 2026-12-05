@@ -30,12 +30,13 @@ Both modes replay a prescribed trajectory on the same initial bed. Full MPM upda
 
 `IsaacContrib-Franka-SandShape-MPM` and `IsaacContrib-Franka-SandShape-HeightField` share the arm, rounded tool, seven incremental joint-position actions, target sampler and SAC learner. At each control step the actor observes the measured height and signed target residual on a 28 × 32 grid, together with arm state, tool pose and remaining time. The target is a volume-balanced change to the reset surface. Training mixes near-tool cuts, curved cuts and paired cuts. Forks and corners are reserved for evaluation.
 
-Prepare the lower-density bed once and supply the same file to both tasks. The MPM preset uses a 6 mm grid with one sample per voxel edge and 71,000 live particle slots per tray. The height-field simulation resolves 56 × 64 columns and projects them onto the same observation grid.
+Download the reproducible, lower-density reset and supply the same file to both tasks. Its 118,668 particles and archived columns fit the preset. A separately settled particle distribution can activate additional tiles and requires its own reserve check. The MPM preset uses a 6 mm grid with one sample per voxel edge and 71,000 live particle slots per tray. The height-field simulation resolves 56 × 64 columns and projects them onto the same observation grid.
 
 ```bash
 bed=datasets/franka_soil_shape/flat_6mm_1ppc.npz
-uv run --no-sync python scripts/environments/state_machine/prepare_franka_sand_stroke.py \
-  --voxel-size 0.006 --particles-per-cell 1 --output "$bed"
+curl --create-dirs -fL -o "$bed" \
+  https://github.com/maxkra15/IsaacLab/releases/download/franka-soil-shaping-bed-v1/flat.npz
+printf '%s  %s\n' 67921662c5372ecaaced68fc878bf92161f6b41e148b6cb08788aa49bca2a240 "$bed" | sha256sum --check
 uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-SandShape-MPM \
   --num_envs 4 --device cuda:0 --viz none env.flat_state_file="$PWD/$bed"
 uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-SandShape-HeightField \
@@ -44,7 +45,7 @@ uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-S
 
 Success requires at least a 55% reduction in whole-bed mean absolute height error, tool clearance, and a settled surface. The dense reward is the discounted change in normalized progress. Moving sand away and back cannot increase discounted return over the same interval. An invalid exit or an unsettled or uncleared timeout receives the minimum terminal potential. SAC uses the same discount as the environment. End-of-episode metrics include invalid trials.
 
-Use the evaluation script with the same snapshot, split and case count for each policy and baseline. A zero action requests zero offset from the measured joint positions at that control step. Replace `--control zero` with `--checkpoint path/to/model.pt` for deterministic policy actions. Evaluate both training-family and held-out cases.
+Use the evaluation script with the same snapshot, split and case count for each policy and baseline. A zero action holds the commanded joint reference. The actor observes joint tracking error. Use `--controller measured-relative` only for checkpoints collected with `env.integrate_joint_targets=False`. Replace `--control zero` with `--checkpoint path/to/model.pt` for deterministic policy actions. Evaluate both training-family and held-out cases.
 
 ```bash
 uv run --no-sync python scripts/benchmarks/evaluate_franka_soil_shape.py \

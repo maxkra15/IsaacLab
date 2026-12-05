@@ -62,13 +62,13 @@ class SoilShapeTask:
         self._potential[ids] = 0.0
         self.invalid[ids] = False
 
-    def observations(self, surface, joint_pos, joint_vel, actions, tip, remaining_fraction):
+    def observations(self, surface, joint_pos, joint_vel, joint_feedback, tip, remaining_fraction):
         """Return measured bed height, the signed remaining height error, and observable robot state."""
         return torch.cat(
             (
                 joint_pos,
                 0.1 * joint_vel,
-                actions,
+                joint_feedback,
                 tip,
                 remaining_fraction.reshape(-1, 1),
                 (surface / 0.05).flatten(1),

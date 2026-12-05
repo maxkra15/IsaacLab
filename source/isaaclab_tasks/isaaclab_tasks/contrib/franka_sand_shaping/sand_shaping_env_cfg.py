@@ -283,6 +283,8 @@ class FrankaSandShapeWorkspaceEnvCfg(DirectRLEnvCfg):
     state_space = 0
     joint_position_step: float = 0.08
     """Joint offset in radians at unit action. Zero selects absolute targets across the joint limits."""
+    integrate_joint_targets: bool = False
+    """Accumulate joint increments from the previous position command; a zero action holds that command."""
     goal_depth: float = 0.012
     goal_radii: tuple[float, float] | None = (0.22, 0.84)
     """Radial limits for reachable goal footprints in meters."""

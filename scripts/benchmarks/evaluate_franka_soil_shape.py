@@ -29,6 +29,12 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path)
     source.add_argument("--control", choices=("initial", "zero"))
+    parser.add_argument(
+        "--controller",
+        choices=("integrated", "measured-relative"),
+        default="integrated",
+        help="Use the same joint command and observation convention as the checkpoint.",
+    )
     parser.add_argument("--flat-state", type=Path, required=True)
     parser.add_argument("--split", choices=("train", "heldout"), default="heldout")
     parser.add_argument("--num-envs", type=int, default=4)
@@ -42,6 +48,7 @@ def main():
     task = f"IsaacContrib-Franka-SandShape-{args.model}"
     cfg = parse_env_cfg(task, device=args.device, num_envs=args.num_envs)
     cfg.seed, cfg.goal_split = args.seed, args.split
+    cfg.integrate_joint_targets = args.controller == "integrated"
     cfg.flat_state_file = str(args.flat_state.resolve())
     agent = load_cfg_from_registry(task, "rsl_rl_cfg_entry_point")
     agent.device = args.device
@@ -108,6 +115,7 @@ def main():
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
     summary = dict(
         model=args.model,
+        controller=args.controller,
         split=args.split,
         seed=args.seed,
         policy=args.control or args.checkpoint.name,

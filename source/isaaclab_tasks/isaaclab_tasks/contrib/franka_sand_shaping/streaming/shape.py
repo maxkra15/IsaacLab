@@ -27,6 +27,7 @@ class FrankaStreamShapeEnvCfg(FrankaSandStrokeEnvCfg):
     rigid_contact_nodes_per_tray = 16_384
     goal_split: str = "train"
     shaping_discount: float = 0.99
+    integrate_joint_targets = True
     capture_shape_step: bool = True
     is_finite_horizon = True
     compute_final_obs = True
@@ -74,15 +75,7 @@ class StreamedSoilShapeEnv(StreamedFranka):
     def _get_observations(self):
         if not hasattr(self, "shape_task"):
             return {"policy": self.surface.new_zeros(self.num_envs, self.cfg.observation_space)}
-        obs = self.shape_task.observations(
-            self.surface,
-            self.robot.data.joint_pos.torch[:, self._joint_ids],
-            self.robot.data.joint_vel.torch[:, self._joint_ids],
-            self._actions,
-            self.tool_pose_e,
-            1.0 - self.episode_length_buf / self.max_episode_length,
-        )
-        return {"policy": obs}
+        return self._shape_map_observations()
 
     def _evaluate_map(self):
         self._update_surface()

@@ -60,6 +60,8 @@ class FrankaShaperArm:
     """Common Panda action, flange and TCP convention for each sand model."""
 
     def _init_arm(self) -> None:
+        if self.cfg.integrate_joint_targets and self.cfg.joint_position_step <= 0.0:
+            raise ValueError("Integrated joint targets require a positive joint_position_step.")
         self.robot = self.scene["robot"]
         joint_ids, _ = self.robot.find_joints(ARM_JOINT_NAMES, preserve_order=True)
         self._joint_ids = torch.tensor(joint_ids, dtype=torch.int32, device=self.device)
@@ -89,21 +91,47 @@ class FrankaShaperArm:
         self._actions.copy_(actions)
         joints = self.robot.data.joint_pos.torch[:, self._joint_ids]
         lower, upper = self._joint_limits.unbind(dim=-1)
+        reference = self._joint_target if self.cfg.integrate_joint_targets else joints
         if self.cfg.joint_position_step > 0.0:
-            target = joints + actions * self.cfg.joint_position_step
+            delta = actions * self.cfg.joint_position_step
+            if self.cfg.integrate_joint_targets:
+                # Limit further windup against contact. A zero command always holds,
+                # even when an external force pushes the arm past the tracking bound.
+                error = reference - joints
+                delta = delta.clamp((-0.08 - error).clamp_max(0.0), (0.08 - error).clamp_min(0.0))
+            target = reference + delta
         else:
             scale = torch.where(actions >= 0.0, upper - self._home_joints, self._home_joints - lower)
             target = self._home_joints + actions * scale
-        target = (joints + (target - joints).clamp(-0.08, 0.08)).clamp(lower, upper)
+        target = (reference + (target - reference).clamp(-0.08, 0.08)).clamp(lower, upper)
         if self.cfg.tool_speed_limit:
             # Scale the joint step using the linearized motion bound for any point on the tool.
             jacobian = self.robot.data.body_link_jacobian_w.torch[:, self._flange_id - 1, :, self._joint_ids]
-            delta = target - joints
+            delta = target - reference
             motion = (jacobian @ delta[..., None]).squeeze(-1)
             distance = motion[:, :3].norm(dim=-1) + SHAPER_FLANGE_RADIUS * motion[:, 3:].norm(dim=-1)
             scale = (self.cfg.tool_speed_limit * self.step_dt / distance.clamp_min(1.0e-6)).clamp_max(1.0)
-            target = (joints + scale[:, None] * delta).clamp(lower, upper)
+            target = (reference + scale[:, None] * delta).clamp(lower, upper)
         self._joint_target.copy_(target)
+
+    def _shape_map_observations(self):
+        joints = self.robot.data.joint_pos.torch[:, self._joint_ids]
+        # Make the held joint references observable in units of one command step.
+        feedback = (
+            (self._joint_target - joints) / self.cfg.joint_position_step
+            if self.cfg.integrate_joint_targets
+            else self._actions
+        )
+        return {
+            "policy": self.shape_task.observations(
+                self.surface,
+                joints,
+                self.robot.data.joint_vel.torch[:, self._joint_ids],
+                feedback,
+                self.tool_pose_e,
+                1.0 - self.episode_length_buf / self.max_episode_length,
+            )
+        }
 
     def _apply_action(self) -> None:
         self.robot.actuators.target_command.set_position_index(value=self._joint_target, joint_ids=self._joint_ids)

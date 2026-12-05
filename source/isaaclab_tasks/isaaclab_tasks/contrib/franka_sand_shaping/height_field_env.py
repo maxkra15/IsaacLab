@@ -47,6 +47,7 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     episode_length_s = 8.0
     goal_split: str = "train"
     shaping_discount: float = 0.99
+    integrate_joint_targets = True
     capture_shape_step: bool = True
     is_finite_horizon = True
     compute_final_obs = True
@@ -194,16 +195,7 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
         )
 
     def _get_observations(self):
-        return {
-            "policy": self.shape_task.observations(
-                self.surface,
-                self.robot.data.joint_pos.torch[:, self._joint_ids],
-                self.robot.data.joint_vel.torch[:, self._joint_ids],
-                self._actions,
-                self.tool_pose_e,
-                1.0 - self.episode_length_buf / self.max_episode_length,
-            )
-        }
+        return self._shape_map_observations()
 
     def _evaluate_map(self):
         h, w = self.cfg.heightmap_shape
@@ -212,7 +204,7 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
         invalid = ~torch.isfinite(self.surface).all((1, 2)) | ~torch.isfinite(pose).all(1)
         settled = (self.surface - self._previous_surface).abs().amax((1, 2)) <= 0.0015
         self._previous_surface.copy_(self.surface)
-        clear = self._shaper_clearance(pose, tops=self.soil.height) >= 0.004
+        clear = self._shaper_clearance(pose, tops=self.soil.height) > 0.004
         timeout = self.episode_length_buf >= self.max_episode_length
         reward, success = self.shape_task.advance(self.surface, clear, settled, invalid, timeout)
         return (
