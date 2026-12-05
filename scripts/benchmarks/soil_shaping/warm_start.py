@@ -26,6 +26,35 @@ from isaaclab_rl.entrypoints.backends.runner_rsl_rl import create_rsl_rl_runner,
 from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry, parse_env_cfg
 
 
+def stroke_design(n, seed, device, curves):
+    """Generate independent training strokes and, for curves, withheld opposite-bend pairs."""
+    if curves:
+        if n % 2:
+            raise ValueError("An even number of trays is required for mirrored curve pairs.")
+        pair_count = max(1, n // 10)
+        train_n = n - 2 * pair_count
+        heldout_seed = 710_213
+        train_seed = seed % 2**32
+        if train_seed == heldout_seed:
+            train_seed += 1
+        dtrain = torch.quasirandom.SobolEngine(7, scramble=True, seed=train_seed).draw(train_n)
+        # Equal numbers of each bend in an independent Sobol dimension, plus 25% straight retention examples.
+        ds = dtrain[:, 5]
+        dtrain[:, 5] = torch.where(ds < 0.375, -1.0, torch.where(ds < 0.75, 1.0, 0.0))
+        dtest = (
+            torch.quasirandom.SobolEngine(7, scramble=True, seed=heldout_seed).draw(pair_count).repeat_interleave(2, 0)
+        )
+        dtest[:, 5] = torch.tensor([-1.0, 1.0]).repeat(pair_count)
+        design = torch.cat((dtrain, dtest), 0).to(device)
+    else:
+        design = torch.quasirandom.SobolEngine(5, scramble=True, seed=seed).draw(n).to(device)
+        train_n = 3 * n // 4
+    # Vary length and depth. Keep starts near the TCP and headings within 21.6 degrees of forward.
+    design[:, :2] = 0.5 + (design[:, :2] - 0.5) * 0.12
+    design[:, 3] = 0.5 + (design[:, 3] - 0.5) * 0.12
+    return design, train_n
+
+
 def demonstrated_path(env, design):
     """Request a short contact motion from the generator. The student sees only its realized height map."""
     home = env.tool_pose_e.clone()
@@ -39,16 +68,25 @@ def demonstrated_path(env, design):
     approach, retreat = start.clone(), end.clone()
     approach[:, 2] = retreat[:, 2] = home[:, 2] + 0.016
     # Time is in 30 Hz control steps. The last hold lets the column flux settle.
-    return home[:, 3:], [(0, home[:, :3]), (28, approach), (54, start), (104, end), (132, retreat), (216, retreat)]
+    bend = None
+    if design.shape[1] == 7:
+        sag = (0.016 + 0.008 * design[:, 6:7]) * design[:, 5:6].sign()
+        normal = torch.stack((-direction[:, 1], direction[:, 0]), -1)
+        bend = torch.nn.functional.pad(normal * sag, (0, 1))
+    knots = [(0, home[:, :3]), (28, approach), (54, start), (104, end), (132, retreat), (216, retreat)]
+    return home[:, 3:], knots, bend
 
 
-def demonstration_action(env, rotation, path, step):
+def demonstration_action(env, rotation, path, bend, step):
     """Translate demonstrated tool waypoints into normalized Panda joint-position increments."""
     i = next(i for i in range(1, len(path)) if step <= path[i][0])
     t0, p0 = path[i - 1]
     t1, p1 = path[i]
     fraction = (step - t0) / (t1 - t0)
-    desired = torch.lerp(p0, p1, fraction * fraction * (3 - 2 * fraction))
+    u = fraction * fraction * (3 - 2 * fraction)
+    desired = torch.lerp(p0, p1, u)
+    if bend is not None and t0 == 54 and t1 == 104:
+        desired = desired + 4 * u * (1 - u) * bend
     pose = env.tool_pose_e
     jac = env.robot.data.body_link_jacobian_w.torch[:, env._flange_id - 1, :, env._joint_ids]
     flange = env.robot.data.body_link_pose_w.torch[:, env._flange_id, :3] - env.scene.env_origins
@@ -81,16 +119,22 @@ def collect(game, design):
     game.reset()
     reference = env.surface.clone()
     pixels = reference[0].numel()
-    rotation, path = demonstrated_path(env, design)
+    rotation, path, bend = demonstrated_path(env, design)
     # Suppress success resets during data collection. This arbitrary sentinel never enters a student's dataset.
     assign(env, reference + 0.10)
     obs, labels = [], []
+    trace = {}
     for step in range(1, path[-1][0] + 1):
         x = env._get_observations()["policy"]
-        y = demonstration_action(env, rotation, path, step)
+        y = demonstration_action(env, rotation, path, bend, step)
         obs.append(x)
         labels.append(y)
         game.step(y)
+        if step in (54, 79, 104):
+            trace[step] = env.tool_pose_e[:, :2].clone()
+    chord = trace[104] - trace[54]
+    cross = (trace[79][:, 1] - trace[54][:, 1]) * chord[:, 0] - (trace[79][:, 0] - trace[54][:, 0]) * chord[:, 1]
+    actual_sag = cross / chord.norm(dim=1).clamp_min(1e-6)
     target = env.surface.clone()
     valid = (
         (env.episode_length_buf == path[-1][0])
@@ -104,7 +148,7 @@ def collect(game, design):
     )
     x = torch.stack(obs, dim=1)
     x[:, :, -pixels:] = (target.flatten(1)[:, None] - 0.05 * x[:, :, -2 * pixels : -pixels]) / 0.02
-    return x, torch.stack(labels, dim=1), target, valid
+    return x, torch.stack(labels, dim=1), target, valid, actual_sag
 
 
 def height_basis(env):
@@ -205,16 +249,20 @@ def score(game, actor, target, chosen, case_ids, condition, design, output):
     final = torch.zeros_like(before)
     success = torch.zeros_like(done)
     invalid = torch.zeros_like(done)
-    rotation, path = demonstrated_path(env, design) if condition == "teacher" else (None, None)
+    rotation, path, bend = demonstrated_path(env, design) if condition == "teacher" else (None, None, None)
     permuted = target.clone()
     if condition == "shuffled":
         permuted[chosen] = target[chosen].roll(1, 0)
+    elif condition == "opposite_bend":
+        # Reserved locations, heading, curvature magnitude and depth are identical within each sign-swapped pair.
+        pair = target[chosen].reshape(-1, 2, *target.shape[1:]).flip(1).reshape(-1, *target.shape[1:])
+        permuted[chosen] = pair
     for step in range(1, env.max_episode_length + 1):
         x = env._get_observations()["policy"]
-        if condition == "shuffled":
+        if condition in ("shuffled", "opposite_bend"):
             x[:, -target[0].numel() :] = ((permuted - env.surface) / 0.02).flatten(1)
         if condition == "teacher":
-            a = demonstration_action(env, rotation, path, min(step, path[-1][0]))
+            a = demonstration_action(env, rotation, path, bend, min(step, path[-1][0]))
         else:
             a = torch.zeros_like(env._actions) if condition == "zero" else act(actor, x)
         _, _, terminated, timed_out, info = game.step(a)
@@ -259,6 +307,11 @@ def score(game, actor, target, chosen, case_ids, condition, design, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--curves",
+        action="store_true",
+        help="Mix straight and curved training strokes and reserve mirrored pairs for evaluation.",
+    )
     parser.add_argument("--model", choices=("HeightField", "MPM"), default="HeightField")
     parser.add_argument("--case-ids", type=int, nargs="+", help="Frozen archive case IDs to score in this batch.")
     parser.add_argument("--flat-state", type=Path, required=True)
@@ -289,8 +342,8 @@ def main():
             order = [np.flatnonzero(id_data == case)[0] for case in args.case_ids]
             target_data, design_data, id_data = target_data[order], design_data[order], id_data[order]
         n = len(id_data)
-        if n < 2 or target_data.shape != (n, 28, 32) or design_data.shape != (n, 5):
-            raise ValueError("Expected one 28x32 map and five demonstration parameters per case.")
+        if n < 2 or target_data.shape != (n, 28, 32) or design_data.shape not in ((n, 5), (n, 7)):
+            raise ValueError("Expected one 28x32 map and a five- or seven-value demonstration design per case.")
     task = f"IsaacContrib-Franka-SandShape-{args.model}"
     cfg = parse_env_cfg(task, device="cuda:0", num_envs=n)
     cfg.seed, cfg.flat_state_file = args.seed, str(args.flat_state.resolve())
@@ -311,20 +364,22 @@ def main():
             reserve = torch.ones(n, device=env.device, dtype=torch.bool)
             checkpoint = args.checkpoint
         else:
-            design = torch.quasirandom.SobolEngine(5, scramble=True, seed=args.seed).draw(n).to(env.device)
-            # Vary length and depth. Keep starts near the TCP and headings within 21.6 degrees of forward.
-            design[:, :2] = 0.5 + (design[:, :2] - 0.5) * 0.12
-            design[:, 3] = 0.5 + (design[:, 3] - 0.5) * 0.12
+            design, train_n = stroke_design(n, args.seed, env.device, args.curves)
             case_ids = torch.arange(n, device=env.device)
-            train = case_ids < 3 * n // 4
-            x, y, targets, valid = collect(game, design)
+            train = case_ids < train_n
+            x, y, targets, valid, actual_sag = collect(game, design)
             keep, reserve = valid & train, valid & ~train
-            if not keep.any() or not reserve.any():
+            if not keep.any() or not reserve.any() or (args.curves and not valid[~train].all()):
                 raise RuntimeError("The requested design produced insufficient clear and settled shape targets.")
             loss, prediction = fit_phase_policy(actor, x[keep], y[keep], env, args.updates)
             with torch.no_grad():
                 probe = x[reserve, ::12].reshape(-1, x.shape[-1])
-                torch.testing.assert_close(act(actor, probe), prediction(probe), atol=5e-4, rtol=1e-3)
+                fold_error_rad = (
+                    float((act(actor, probe) - prediction(probe)).abs().max()) * env.cfg.joint_position_step
+                )
+                if not 0.0 <= fold_error_rad <= 1.0e-4:
+                    raise RuntimeError(f"Joint increment folding error {fold_error_rad} rad")
+                result["max_folding_error_rad"] = fold_error_rad
             result.update(fit_cases=int(keep.sum()), updates=args.updates, loss=loss)
             np.savez_compressed(
                 args.output / "training_goals.npz",
@@ -333,10 +388,17 @@ def main():
                 displacements_m=(targets[keep] - env._initial_surface).cpu().numpy(),
                 flat_state_sha256=bed_hash,
             )
+            curvature = {}
+            if args.curves:
+                curvature["actual_midpoint_offset_m"] = actual_sag[reserve].cpu().numpy()
+                curvature["commanded_midpoint_offset_m"] = (
+                    ((0.016 + 0.008 * design[reserve, 6]) * design[reserve, 5]).cpu().numpy()
+                )
             np.savez_compressed(
                 args.output / "heldout_surfaces.npz",
                 target=targets[reserve].cpu().numpy(),
                 design=design[reserve].cpu().numpy(),
+                **curvature,
                 case_id=case_ids[reserve].cpu().numpy(),
                 flat_state_sha256=bed_hash,
             )
@@ -347,7 +409,15 @@ def main():
             torch.save({**runner.alg.save(), "iter": 0, "infos": result.copy()}, checkpoint)
         with checkpoint.open("rb") as stream:
             result["checkpoint_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-        for name in ("zero", "teacher", "policy", "shuffled"):
+        controls = ["zero", "teacher", "policy", "shuffled"]
+        selected = design[reserve]
+        if selected.shape[1] == 7 and len(selected) % 2 == 0:
+            # The opposite-bend control requires complete pairs, including after --case-ids selection.
+            a, b = selected[::2], selected[1::2]
+            shared = [0, 1, 2, 3, 4, 6]
+            if torch.equal(a[:, shared], b[:, shared]) and torch.equal(a[:, 5], -b[:, 5]):
+                controls.append("opposite_bend")
+        for name in controls:
             guard = getattr(env, "validate_rollouts", None)
             with guard(32) if guard else nullcontext():
                 result[name] = score(game, actor, targets, reserve, case_ids, name, design, args.output)
