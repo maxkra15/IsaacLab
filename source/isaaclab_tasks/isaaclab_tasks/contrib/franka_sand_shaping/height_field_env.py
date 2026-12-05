@@ -46,6 +46,8 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     observation_space = SoilShapeTask.observation_size((28, 32))
     episode_length_s = 8.0
     goal_split: str = "train"
+    training_goals_file: str | None = None
+    """Optional measured training displacements mixed equally with procedural goals."""
     shaping_discount: float = 0.99
     integrate_joint_targets = True
     capture_shape_step: bool = True
@@ -140,6 +142,7 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             seed=self.cfg.seed or 0,
             split=self.cfg.goal_split,
             discount=self.cfg.shaping_discount,
+            training_goals_file=self.cfg.training_goals_file,
         )
         self._previous_surface = self.surface.clone()
         self._map_tip = self.tool_pose_e.clone()

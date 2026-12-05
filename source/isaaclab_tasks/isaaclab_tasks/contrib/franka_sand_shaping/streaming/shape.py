@@ -26,6 +26,8 @@ class FrankaStreamShapeEnvCfg(FrankaSandStrokeEnvCfg):
     sparse_reserve_per_world = (65_536, 2_048, 128, 64)
     rigid_contact_nodes_per_tray = 16_384
     goal_split: str = "train"
+    training_goals_file: str | None = None
+    """Optional measured training displacements mixed equally with procedural goals."""
     shaping_discount: float = 0.99
     integrate_joint_targets = True
     capture_shape_step: bool = True
@@ -53,6 +55,7 @@ class StreamedSoilShapeEnv(StreamedFranka):
             seed=self.cfg.seed or 0,
             split=self.cfg.goal_split,
             discount=self.cfg.shaping_discount,
+            training_goals_file=self.cfg.training_goals_file,
         )
         self._map_graphs = {}
         self._map_tip = self.tool_pose_e.clone()

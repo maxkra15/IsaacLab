@@ -56,3 +56,24 @@ uv run --no-sync python scripts/benchmarks/evaluate_franka_soil_shape.py \
 ```
 
 The native rigid and soil updates and the SAC actor, replay insertion and learning updates support CUDA graph replay. The streaming solver checks capacity before consuming a rollout and before resetting individual trays. Timing should include collection, partial resets and optimization, with graph construction reported separately.
+
+### Learn a short forward stroke from achieved surfaces
+
+On the same settled 6 mm, two-particles-per-voxel-edge snapshot, the warm-start experiment generates 256 physical strokes in the height-field model. Strokes start within 5 mm of the tool, turn up to 21.6° from forward, and travel 3.2–7.3 cm at depths of 6–16 mm. The demonstrator uses resolved-rate IK. The student receives the resulting surface as its goal. It learns seven joint references from the goal and episode phase, with joint tracking feedback in the native SAC actor. This tests a flat-bed motion primitive. The separate fork/corner evaluation tests transfer beyond the demonstrated family.
+
+```bash
+bed=datasets/franka_soil_shape/flat_6mm_2ppc.npz
+warm=logs/franka_soil_forward
+uv run --no-sync python scripts/benchmarks/soil_shaping/warm_start.py \
+  --flat-state "$bed" --num-envs 256 --updates 10000 --seed 42 --output "$warm"
+uv run --no-sync python scripts/benchmarks/soil_shaping/warm_start.py \
+  --flat-state "$bed" --checkpoint "$warm/model_0.pt" --targets "$warm/heldout_surfaces.npz" \
+  --output "$warm/frozen"
+uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-SandShape-HeightField \
+  --num_envs 256 --seed 42 --viz none --checkpoint "$warm/model_0.pt" --no-resume_optimizer_state \
+  "env.flat_state_file=$bed" "env.training_goals_file=$warm/training_goals.npz" agent.algorithm.actor_learning_rate=1e-7
+```
+
+The first 192 design points supply the training-only displacement bank. The remaining 64 supply the frozen target maps. Each validation saves the initial, requested and terminal heights and physical metrics for each policy, shuffled-goal, zero-action and repeat-demonstrator rollout. The training and evaluation splits use disjoint case IDs. Freshly generated checkpoints include a fresh critic and initialize stochastic joint-action standard deviation to 0.08. In the release, `model_0.pt` is the frozen evaluation actor and `model_sac_init.pt` is the SAC initializer. Their deterministic outputs are identical. Use the latter as `--checkpoint` when continuing from the published weights. [Forward-stroke policy and evaluation assets](https://github.com/maxkra15/IsaacLab/releases/tag/franka-soil-forward-primitive-v1)
+
+The frozen actor reached the physical success criterion on 63/64 withheld forward strokes, compared with 6/64 under shuffled goals and 0/64 with zero actions. Repeating the supervised fit from scratch yielded 59/64. On the original held-out fork/corner target maps the frozen actor scored 0/64. After 64 SAC iterations on the 50:50 mixture, the lower actor learning rate in the command above retained 64/64 forward strokes. A matched continuation at `1e-6` retained 0/64.

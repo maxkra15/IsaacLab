@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Run from the repository root. Pass a published 40-character Isaac Lab commit,
 # the qualification workflow ID, and the solver task ID as submit overrides.
+# Pass each optional public asset as a URL and SHA-256 via --set-string.
 version: 2
 workflow:
   name: "{{name}}"
@@ -34,6 +35,11 @@ workflow:
         GPUS_PER_NODE: "{{gpus}}"
         LAB_REV: "{{revision}}"
         TASK_ID: "{{task}}"
+        CHECKPOINT_URL: "{{checkpoint_url}}"
+        CHECKPOINT_SHA256: "{{checkpoint_sha256}}"
+        TRAINING_GOALS_URL: "{{training_goals_url}}"
+        TRAINING_GOALS_SHA256: "{{training_goals_sha256}}"
+        ACTOR_LR: "{{actor_lr}}"
         NUM_ENVS: "{{envs}}"
         ITERATIONS: "{{iterations}}"
         TRAIN_SEED: "{{seed}}"
@@ -53,6 +59,11 @@ workflow:
     {% endfor %}
 default-values:
   name: franka-soil-shape
+  checkpoint_url: ""
+  checkpoint_sha256: ""
+  training_goals_url: ""
+  training_goals_sha256: ""
+  actor_lr: ""
   revision: required
   runtime: required
   task: IsaacContrib-Franka-SandShape-MPM

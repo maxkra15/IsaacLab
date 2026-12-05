@@ -8,6 +8,31 @@ set -euo pipefail
 work=/osmo/run/workspace/soil
 mkdir -p "$work" "$TRAIN_OUTPUT"
 cd "$work"
+fetch_training_asset() {
+    local url=$1 checksum=$2 filename=$3
+    if [[ -z $url && -z $checksum ]]; then return; fi
+    if [[ $url != https://* || ! $checksum =~ ^[[:xdigit:]]{64}$ ]]; then
+        echo "$filename requires both an HTTPS URL and its SHA-256." >&2
+        return 2
+    fi
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 4 --output "$filename" --url "$url"
+    printf '%s  %s\n' "$checksum" "$filename" | sha256sum -c
+    sha256sum "$filename" > "$TRAIN_OUTPUT/$filename.sha256"
+}
+fetch_training_asset "${CHECKPOINT_URL:-}" "${CHECKPOINT_SHA256:-}" warm-start.pt
+fetch_training_asset "${TRAINING_GOALS_URL:-}" "${TRAINING_GOALS_SHA256:-}" training-goals.npz
+checkpoint_args=()
+config_args=()
+if [[ -n ${CHECKPOINT_URL:-} ]]; then checkpoint_args=(--checkpoint "$work/warm-start.pt" --no-resume_optimizer_state); fi
+if [[ -n ${TRAINING_GOALS_URL:-} ]]; then config_args+=("env.training_goals_file=$work/training-goals.npz"); fi
+if [[ -n ${ACTOR_LR:-} ]]; then
+    rate=$(python3 -c 'import math, sys
+rate = float(sys.argv[1])
+if not (math.isfinite(rate) and rate > 0):
+    sys.exit("actor_lr must be a finite positive number")
+print(repr(rate))' "$ACTOR_LR")
+    config_args+=("agent.algorithm.actor_learning_rate=$rate")
+fi
 (cd "$RUNTIME_INPUT" && sha256sum -c SHA256SUMS)
 tar -xzf "$RUNTIME_INPUT/runtime.tar.gz"
 git init -q IsaacLab
@@ -53,5 +78,5 @@ else
 fi
 "$uv" run --no-sync python -u -m isaaclab "${launch[@]}" --rl_library rsl_rl --task "$TASK_ID" \
     --num_envs "$NUM_ENVS" --max_iterations "$ITERATIONS" --seed "$TRAIN_SEED" --viz none \
-    --logger wandb --log_project_name franka_sandshape --run_timestamp "$WANDB_RUN_ID" \
-    "env.flat_state_file=$work/flat.npz" agent.save_interval="$SAVE_INTERVAL"
+    "${checkpoint_args[@]}" --logger wandb --log_project_name franka_sandshape --run_timestamp "$WANDB_RUN_ID" \
+    "env.flat_state_file=$work/flat.npz" agent.save_interval="$SAVE_INTERVAL" "${config_args[@]}"

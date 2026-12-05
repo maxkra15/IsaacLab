@@ -7,6 +7,7 @@
 
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -132,3 +133,27 @@ def test_dense_map_return_rejects_cycles_and_only_pays_persistent_final_shape():
     assert metrics["shape_error_m"][0] < metrics["shape_initial_error_m"][0]
     reward, _ = task.advance(bed, true, true, false, false)
     torch.testing.assert_close(reward[:2], torch.zeros(2), atol=2e-6, rtol=0)
+
+
+def test_measured_training_targets_leave_heldout_geometry_untouched(tmp_path):
+    cells = heightmap_cell_centers((0.23, 0.79), (-0.35, 0.35), (28, 32), device="cpu")
+    ids = torch.arange(96)
+    bed = torch.zeros(len(ids), 28, 32)
+    tips = torch.tensor((0.49, 0.0)).expand(len(ids), 2)
+    changes = torch.zeros(2, 28, 32)
+    changes[:, 7, 12] = torch.tensor((0.008, 0.014))
+    changes[:, 7, 21] = -changes[:, 7, 12]
+    bank = tmp_path / "training.npz"
+    np.savez(bank, displacements_m=changes.numpy())
+    for split in ("train", "heldout"):
+        baseline = SoilShapeTask(cells, len(ids), seed=42, split=split, discount=0.99)
+        mixed = SoilShapeTask(cells, len(ids), seed=42, split=split, discount=0.99, training_goals_file=str(bank))
+        for task in (baseline, mixed):
+            task.reset(ids, bed, tips, case_ids=ids)
+        measured = mixed.family == 5
+        torch.testing.assert_close(mixed.target[~measured], baseline.target[~measured])
+        if split == "train":
+            torch.testing.assert_close(mixed.target[measured].unique(dim=0), changes)
+            assert (~measured).any()
+        else:
+            assert not measured.any()
