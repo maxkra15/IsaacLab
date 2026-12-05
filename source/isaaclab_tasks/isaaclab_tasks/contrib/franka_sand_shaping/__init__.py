@@ -27,3 +27,18 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{__name__}.streaming.agent:FrankaSandStrokePPORunnerCfg",
     },
 )
+
+
+for model, env_entry, cfg_entry in (
+    ("MPM", ".streaming.shape:make_env", ".streaming.shape:FrankaStreamShapeEnvCfg"),
+    ("HeightField", ".height_field_env:FrankaHeightFieldEnv", ".height_field_env:FrankaHeightFieldEnvCfg"),
+):
+    gym.register(
+        id=f"IsaacContrib-Franka-SandShape-{model}",
+        entry_point=f"{__name__}{env_entry}",
+        disable_env_checker=True,
+        kwargs={
+            "env_cfg_entry_point": f"{__name__}{cfg_entry}",
+            "rsl_rl_cfg_entry_point": f"{__name__}.shape_agent:FrankaSoilShapeSACCfg",
+        },
+    )

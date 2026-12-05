@@ -25,3 +25,31 @@ uv run --no-sync python scripts/benchmarks/benchmark_franka_sand_shaping.py \
 ```
 
 Both modes replay a prescribed trajectory on the same initial bed. Full MPM updates every material point. Streaming allocates a fixed particle pool per tray for the tool footprint and moving soil. Environments share an immutable reset template on the GPU. Total memory also includes this template, the terrain archives, the sparse grid and the rigid-body solver. When a tile leaves the active region and becomes quiet, the archive stores column heights and grain counts. Revisiting that tile reconstructs particles at rest, so velocity and stress history in evicted material are approximate. Pass `--surface-output full.npz` or `--surface-output stream.npz` to save the initial and final heights on the same tray grid for a deformation comparison.
+
+## Train toward a target surface
+
+`IsaacContrib-Franka-SandShape-MPM` and `IsaacContrib-Franka-SandShape-HeightField` share the arm, rounded tool, seven incremental joint-position actions, target sampler and SAC learner. At each control step the actor observes the measured height and signed target residual on a 28 × 32 grid, together with arm state, tool pose and remaining time. The target is a volume-balanced change to the reset surface. Training mixes near-tool cuts, curved cuts and paired cuts. Forks and corners are reserved for evaluation.
+
+Prepare the lower-density bed once and supply the same file to both tasks. The MPM preset uses a 6 mm grid with one sample per voxel edge and 71,000 live particle slots per tray. The height-field simulation resolves 56 × 64 columns and projects them onto the same observation grid.
+
+```bash
+bed=datasets/franka_soil_shape/flat_6mm_1ppc.npz
+uv run --no-sync python scripts/environments/state_machine/prepare_franka_sand_stroke.py \
+  --voxel-size 0.006 --particles-per-cell 1 --output "$bed"
+uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-SandShape-MPM \
+  --num_envs 4 --device cuda:0 --viz none env.flat_state_file="$PWD/$bed"
+uv run --no-sync isaaclab train --rl_library rsl_rl --task IsaacContrib-Franka-SandShape-HeightField \
+  --num_envs 64 --device cuda:0 --viz none env.flat_state_file="$PWD/$bed"
+```
+
+Success requires at least a 55% reduction in whole-bed mean absolute height error, tool clearance, and a settled surface. The dense reward is the discounted change in normalized progress. Moving sand away and back cannot increase discounted return over the same interval. An invalid exit or an unsettled or uncleared timeout receives the minimum terminal potential. SAC uses the same discount as the environment. End-of-episode metrics include invalid trials.
+
+Use the evaluation script with the same snapshot, split and case count for each policy and baseline. A zero action requests zero offset from the measured joint positions at that control step. Replace `--control zero` with `--checkpoint path/to/model.pt` for deterministic policy actions. Evaluate both training-family and held-out cases.
+
+```bash
+uv run --no-sync python scripts/benchmarks/evaluate_franka_soil_shape.py \
+  --model MPM --flat-state "$bed" --split heldout --cases 16 --num-envs 4 \
+  --control zero --output heldout_zero.json
+```
+
+The native rigid and soil updates and the SAC actor, replay insertion and learning updates support CUDA graph replay. The streaming solver checks capacity before consuming a rollout and before resetting individual trays. Timing should include collection, partial resets and optimization, with graph construction reported separately.

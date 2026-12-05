@@ -83,6 +83,59 @@ def sample_surface_displacements(
     return _balanced_displacement(cells, profile, cut_depth)
 
 
+def sample_shape_target(
+    cells: torch.Tensor, draws: torch.Tensor, tool_xy: torch.Tensor, *, heldout: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build a volume-balanced height change and return its geometric family.
+
+    Training mixes near-tool cuts, freely oriented bends and paired parallel
+    cuts. Evaluation uses forks and connected corners, which never appear in
+    training. The public goal is the signed raster, not a tool trajectory.
+    """
+    kind, x, y, angle, reach, bend, width, depth, gap, extra = draws.unbind(-1)
+    if heldout:
+        family = 3 + (kind >= 0.5).long()
+    else:
+        family = (kind >= 0.55).long() + (kind >= 0.80).long()
+    easy = family == 0
+    nearby = tool_xy + (torch.stack((x, y), -1) - 0.5) * 0.014
+    # Keep both strokes and their terminal deposits inside the reachable bed.
+    low = cells.new_tensor((0.425, -0.130) if heldout else (0.395, -0.155))
+    high = cells.new_tensor((0.580, 0.130) if heldout else (0.610, 0.155))
+    origin = torch.where(easy[:, None], nearby.clamp(low, high), low + (high - low) * torch.stack((x, y), -1))
+    heading = (angle - 0.5) * torch.where(easy, 0.65, 2.0 * math.pi)
+    forward = torch.stack((heading.cos(), heading.sin()), -1)
+    normal = torch.stack((-forward[:, 1], forward[:, 0]), -1)
+    length = torch.where(easy, 0.035 + 0.023 * reach, 0.045 + 0.050 * reach)
+    curvature = torch.where(easy, 0.0, (bend - 0.5) * 0.045)
+    radius = 0.026 + 0.010 * width
+
+    def footprint(start, direction, lateral, extent, sag):
+        end = start + extent[:, None] * direction
+        middle = 0.5 * (start + end) + sag[:, None] * lateral
+        ridge = end + 0.018 * direction
+        cut_path = torch.stack((start, middle, end), 1)
+        fill_path = torch.stack((ridge - 0.019 * lateral, ridge + 0.019 * lateral), 1)
+        cut = _stroke_profile(cells, cut_path, radius)
+        fill = _stroke_profile(cells, fill_path, 1.15 * radius)
+        # Equal cut and fill volume for one localized redistribution.
+        return fill * (cut.sum((1, 2)) / fill.sum((1, 2)).clamp_min(1e-8))[:, None, None] - cut
+
+    profile = footprint(origin, forward, normal, length, curvature)
+    if heldout:
+        turn = (0.95 + 0.75 * extra) * torch.where(gap < 0.5, -1.0, 1.0)
+        second_heading = heading + turn
+        second = torch.stack((second_heading.cos(), second_heading.sin()), -1)
+        lateral = torch.stack((-second[:, 1], second[:, 0]), -1)
+        second_start = torch.where((family == 3)[:, None], origin, origin + length[:, None] * forward)
+    else:
+        second, lateral = forward, normal
+        second_start = origin + (0.045 + 0.030 * gap)[:, None] * normal
+    extra_profile = footprint(second_start, second, lateral, length * (0.65 + 0.25 * extra), -curvature)
+    profile = profile + (family >= 2)[:, None, None] * extra_profile
+    return _balanced_displacement(cells, profile, (0.009 + 0.008 * depth)[:, None, None]), family
+
+
 def sample_achieved_displacements(
     cells: torch.Tensor, library: torch.Tensor, levels: torch.Tensor, *, generator: torch.Generator
 ) -> tuple[torch.Tensor, torch.Tensor]:

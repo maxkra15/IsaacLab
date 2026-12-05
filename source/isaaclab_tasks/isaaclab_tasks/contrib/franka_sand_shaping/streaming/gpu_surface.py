@@ -80,6 +80,7 @@ def install_surface(env, far, far_spill, particle_flags=None):
         escape,
     ]
     worlds, _, rows, cols = far.shape
+    map_only = getattr(env, "_map_only", False)
 
     def update():
         nonlocal depth_layers, raster
@@ -99,8 +100,13 @@ def install_surface(env, far, far_spill, particle_flags=None):
         )
         heights = depth_layers[:, 0].reshape(worlds, rows // 2, 2, cols // 2, 2).mean(dim=(2, 4))
         motion = (heights - env.surface).abs()
-        env._shape_surface_motion.copy_((motion[:, None] * env._region_weights[:, :2]).sum((2, 3)).amax(1))
         env.surface.copy_(heights)
+        env._outside_bed_mass.copy_((spill_counts + far_spill) * env._grain_mass)
+        env._invalid.copy_(invalid)
+        if map_only:
+            env._shape_surface_motion.copy_(motion.amax((1, 2)))
+            return
+        env._shape_surface_motion.copy_((motion[:, None] * env._region_weights[:, :2]).sum((2, 3)).amax(1))
         error = (heights - env.goal_surface).abs()
         if env._pattern_library is not None:
             prior = (error[:, None, None] * env._prior_weights).sum((-2, -1))
@@ -109,7 +115,5 @@ def install_surface(env, far, far_spill, particle_flags=None):
         env._region_errors.copy_(errors.sum((2, 3)))
         env._pair_match.copy_((env._half_stroke_errors(errors) <= 0.5 * env._pair_initial_error).all((1, 2)))
         env.surface_error.copy_(env._region_errors @ env._region_coefficients)
-        env._outside_bed_mass.copy_((spill_counts + far_spill) * env._grain_mass)
-        env._invalid.copy_(invalid)
 
     env._update_surface = update

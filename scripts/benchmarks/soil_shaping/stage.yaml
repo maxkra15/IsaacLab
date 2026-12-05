@@ -1,0 +1,46 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+# Upload the archive produced by pack-runtime.sh to /osmo/run/workspace/input/.
+# The output of this one-GPU qualification is shared by all training ranks.
+version: 2
+workflow:
+  name: franka-soil-shape-runtime
+  timeout: {queue_timeout: 1h, exec_timeout: 30m}
+  resources:
+    default: {gpu: 1, cpu: 8, memory: 48Gi, storage: 48Gi}
+  tasks:
+  - name: prepare
+    image: nvcr.io/nvidia/pytorch:25.10-py3
+    command: [bash, -c]
+    args:
+    - |
+      set -euo pipefail
+      cd /osmo/run/workspace
+      archive=input/runtime-input.tar.gz
+      for attempt in {1..180}; do
+        if [[ -s "$archive" ]] && echo "{{input_hash}}  $archive" | sha256sum -c --status; then break; fi
+        sleep 4
+      done
+      echo "{{input_hash}}  $archive" | sha256sum -c
+      tar -xzf "$archive"
+      (cd warp && python -u build_lib.py --cuda-path /usr/local/cuda --quick --no-standalone --no-use-libmathdx --use-dynamic-cuda --jobs 8)
+      export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+      export PYTHONPATH="$PWD/newton:$PWD/warp"
+      python - <<'PY'
+      import numpy as np
+      import warp as wp
+      with np.load("flat.npz", allow_pickle=False) as data:
+          assert np.isfinite(data["particles"]).all()
+          print("settled particle count:", len(data["particles"]), flush=True)
+      assert wp.get_cuda_device_count() == 1
+      particles = wp.full(16, value=3.0, dtype=wp.float32, device="cuda:0")
+      assert np.allclose(particles.numpy(), 3.0)
+      PY
+      tar -czf "{{output}}/runtime.tar.gz" newton/newton warp/warp flat.npz revisions.txt
+      (cd "{{output}}" && sha256sum runtime.tar.gz > SHA256SUMS)
+      cat revisions.txt
+      cat "{{output}}/SHA256SUMS"
+default-values:
+  input_hash: required

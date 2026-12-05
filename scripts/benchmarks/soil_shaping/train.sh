@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+set -euo pipefail
+[[ $LAB_REV =~ ^[0-9a-f]{40}$ ]]
+work=/osmo/run/workspace/soil
+mkdir -p "$work" "$TRAIN_OUTPUT"
+cd "$work"
+(cd "$RUNTIME_INPUT" && sha256sum -c SHA256SUMS)
+tar -xzf "$RUNTIME_INPUT/runtime.tar.gz"
+git init -q IsaacLab
+git -C IsaacLab fetch -q --depth=1 https://github.com/maxkra15/IsaacLab.git "$LAB_REV"
+git -C IsaacLab checkout -q --detach FETCH_HEAD
+test "$(git -C IsaacLab rev-parse HEAD)" = "$LAB_REV"
+cd IsaacLab
+export UV_PYTHON_PREFERENCE=only-system UV_PYTHON=/usr/bin/python3.12 UV_PROJECT_ENVIRONMENT="$PWD/.venv"
+curl -fsSL --retry 4 https://astral.sh/uv/0.12.9/install.sh -o "$work/install-uv.sh"
+env UV_INSTALL_DIR="$work/bin" sh "$work/install-uv.sh"
+uv="$work/bin/uv"
+"$uv" sync --frozen --extra rsl-rl --extra wandb
+export PYTHONPATH="$work/newton:$work/warp"
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+export WANDB_API_KEY="${WANDB_API_KEY//[[:space:]]/}"
+export WANDB_DISABLE_CODE=true WANDB_DISABLE_GIT=true
+nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv > "$TRAIN_OUTPUT/gpus.csv"
+cat "$work/revisions.txt" > "$TRAIN_OUTPUT/revisions.txt"
+printf 'Lab %s\n' "$LAB_REV" >> "$TRAIN_OUTPUT/revisions.txt"
+cp "$RUNTIME_INPUT/SHA256SUMS" "$TRAIN_OUTPUT/runtime.sha256"
+mkdir -p "$TRAIN_OUTPUT/logs"
+ln -s "$TRAIN_OUTPUT/logs" logs
+"$uv" run --no-sync python - <<'PY'
+import importlib.metadata, os
+import gymnasium as gym
+import isaaclab_tasks
+import torch
+import warp
+import newton
+from pathlib import Path
+from rsl_rl.runners import OffPolicyRunner
+root = Path(os.environ["PYTHONPATH"].split(":")[0]).parent
+assert Path(newton.__file__).resolve().is_relative_to(root / "newton")
+assert Path(warp.__file__).resolve().is_relative_to(root / "warp")
+assert gym.spec(os.environ["TASK_ID"]) and torch.cuda.device_count() == int(os.environ["GPUS_PER_NODE"])
+print("Resolved RSL RL", importlib.metadata.version("rsl-rl-lib-extras"), "rank", os.environ["NODE_RANK"])
+PY
+if (( NUM_NODES * GPUS_PER_NODE > 1 )); then
+    launch=(train_multigpu --num_gpus "$GPUS_PER_NODE" --nnodes "$NUM_NODES"
+            --node_rank "$NODE_RANK" --master_addr "$HOST_ADDR" --master_port 29500)
+else
+    launch=(train)
+fi
+"$uv" run --no-sync python -u -m isaaclab "${launch[@]}" --rl_library rsl_rl --task "$TASK_ID" \
+    --num_envs "$NUM_ENVS" --max_iterations "$ITERATIONS" --seed "$TRAIN_SEED" --viz none \
+    --logger wandb --log_project_name franka_sandshape --run_timestamp "$WANDB_RUN_ID" \
+    "env.flat_state_file=$work/flat.npz" agent.save_interval="$SAVE_INTERVAL"

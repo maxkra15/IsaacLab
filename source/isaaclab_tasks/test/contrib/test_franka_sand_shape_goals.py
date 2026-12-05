@@ -16,6 +16,7 @@ from isaaclab_tasks.contrib.franka_sand_shaping.goals import (
     sample_achieved_patterns,
     surface_displacement_from_strokes,
 )
+from isaaclab_tasks.contrib.franka_sand_shaping.shape_task import SoilShapeTask
 
 pytestmark = pytest.mark.kitless
 
@@ -79,3 +80,55 @@ def test_staged_goals_preserve_previous_work_and_remain_reachable():
     increment = goals[:, 1] - goals[:, 0]
     assert (increment.amin(dim=(1, 2)) < -0.002).all() and (increment.amax(dim=(1, 2)) > 0.002).all()
     assert increment[goals[:, 0].abs() > 0.003].abs().max() < 0.002
+
+
+def test_map_goals_are_volume_balanced_and_heldout_cases_repeat_across_seeds():
+    cells = heightmap_cell_centers((0.23, 0.79), (-0.35, 0.35), (28, 32), device="cpu")
+    ids = torch.arange(128)
+    bed = torch.full((len(ids), 28, 32), 0.095)
+    tips = torch.tensor((0.49, 0.0)).expand(len(ids), 2)
+    targets = []
+    for split, seed, shift in (("train", 29, 0.0), ("heldout", 19, 0.0), ("heldout", 41, 0.02)):
+        task = SoilShapeTask(cells, len(ids), seed=seed, split=split, discount=0.99)
+        task.reset(ids, bed, tips + shift, case_ids=ids)
+        delta = task.target - bed
+        assert (delta.amax((1, 2)) > 0.002).all() and (delta.amin((1, 2)) < -0.002).all()
+        assert delta.sum((1, 2)).abs().max() < 1.0e-6
+        assert len(delta.flatten(1).unique(dim=0)) == len(ids)
+        assert not delta[:, [0, -1]].any() and not delta[:, :, [0, -1]].any()
+        targets.append(delta)
+    assert torch.equal(targets[1], targets[2]) and not torch.equal(targets[0], targets[1])
+
+
+def test_dense_map_return_rejects_cycles_and_only_pays_persistent_final_shape():
+    cells = heightmap_cell_centers((0.23, 0.79), (-0.35, 0.35), (28, 32), device="cpu")
+    gamma = 0.99
+    task = SoilShapeTask(cells, 4, seed=31, split="train", discount=gamma)
+    ids = torch.arange(4)
+    bed = torch.full((4, 28, 32), 0.095)
+    tips = torch.tensor((0.49, 0.0)).expand(4, 2)
+    task.reset(ids, bed, tips)
+    desired = task.target - bed
+    true = torch.ones(4, dtype=torch.bool)
+    false = ~true
+    total = torch.zeros(4)
+    # Make partial progress, spoil the starting bed, recover it, then repeat the original progress.
+    for i, fraction in enumerate((0.42, -8.0, -3.0, 0.0, 0.42)):
+        reward, success = task.advance(bed + fraction * desired, true, true, false, false)
+        total += gamma**i * reward
+        assert not success.any()
+        if i == 2:
+            assert (reward > 0.05).all()  # Recovery is learnable even after severe damage.
+        if i == 3:
+            torch.testing.assert_close(total, torch.zeros(4), atol=2e-6, rtol=0)
+    # A settled partial goal, invalid exit, trapped tool, and actual completed shape.
+    fraction = torch.tensor((0.42, 0.42, 0.42, 0.80))
+    reward, success = task.advance(bed + fraction[:, None, None] * desired, ids != 2, true, ids == 1, ids != 3)
+    total += gamma**5 * reward
+    torch.testing.assert_close(total, gamma**6 * torch.tensor((0.42, -1.0, -1.0, 0.80)), atol=2e-6, rtol=0)
+    assert torch.equal(success, ids == 3)
+    metrics = task.metrics(success, ids == 1)
+    task.reset(ids[:2], bed, tips)
+    assert metrics["shape_error_m"][0] < metrics["shape_initial_error_m"][0]
+    reward, _ = task.advance(bed, true, true, false, false)
+    torch.testing.assert_close(reward[:2], torch.zeros(2), atol=2e-6, rtol=0)

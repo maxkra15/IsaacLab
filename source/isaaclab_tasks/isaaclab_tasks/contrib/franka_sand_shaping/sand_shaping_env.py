@@ -56,7 +56,105 @@ from .shape_reset_bank import MPM_SNAPSHOT_FIELDS, bed_layout, load_shape_reset_
 _SHAPER_CLEARANCE = 0.004
 
 
-class FrankaSandShapeEnv(DirectRLEnv):
+class FrankaShaperArm:
+    """Common Panda action, flange and TCP convention for each sand model."""
+
+    def _init_arm(self) -> None:
+        self.robot = self.scene["robot"]
+        joint_ids, _ = self.robot.find_joints(ARM_JOINT_NAMES, preserve_order=True)
+        self._joint_ids = torch.tensor(joint_ids, dtype=torch.int32, device=self.device)
+        self._flange_id = self.robot.find_bodies(FLANGE_LINK)[0][0]
+        self._joint_limits = self.robot.data.soft_joint_pos_limits.torch[:, self._joint_ids]
+        self._home_joints = self.robot.data.default_joint_pos.torch[:, self._joint_ids].clone()
+        self._joint_target = self._home_joints.clone()
+        self._tool_rotation = torch.tensor(SHAPER_ROT, device=self.device).expand(self.num_envs, -1)
+        contact_point = torch.tensor(SHAPER_TCP, device=self.device).expand(self.num_envs, -1)
+        self._tool_offset = torch.tensor(SHAPER_OFFSET, device=self.device) + quat_apply(
+            self._tool_rotation, contact_point
+        )
+
+        self._actions = torch.zeros((self.num_envs, self.cfg.action_space), device=self.device)
+
+    @property
+    def tool_pose_e(self) -> torch.Tensor:
+        """Tool contact-point position and XYZW orientation in each tray frame."""
+        flange = self.robot.data.body_link_pose_w.torch[:, self._flange_id]
+        position, rotation = combine_frame_transforms(
+            flange[:, :3] - self.scene.env_origins, flange[:, 3:7], self._tool_offset, self._tool_rotation
+        )
+        return torch.cat((position, rotation), dim=-1)
+
+    def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        actions = actions.clamp(-1.0, 1.0)
+        self._actions.copy_(actions)
+        joints = self.robot.data.joint_pos.torch[:, self._joint_ids]
+        lower, upper = self._joint_limits.unbind(dim=-1)
+        if self.cfg.joint_position_step > 0.0:
+            target = joints + actions * self.cfg.joint_position_step
+        else:
+            scale = torch.where(actions >= 0.0, upper - self._home_joints, self._home_joints - lower)
+            target = self._home_joints + actions * scale
+        target = (joints + (target - joints).clamp(-0.08, 0.08)).clamp(lower, upper)
+        if self.cfg.tool_speed_limit:
+            # Scale the joint step using the linearized motion bound for any point on the tool.
+            jacobian = self.robot.data.body_link_jacobian_w.torch[:, self._flange_id - 1, :, self._joint_ids]
+            delta = target - joints
+            motion = (jacobian @ delta[..., None]).squeeze(-1)
+            distance = motion[:, :3].norm(dim=-1) + SHAPER_FLANGE_RADIUS * motion[:, 3:].norm(dim=-1)
+            scale = (self.cfg.tool_speed_limit * self.step_dt / distance.clamp_min(1.0e-6)).clamp_max(1.0)
+            target = (joints + scale[:, None] * delta).clamp(lower, upper)
+        self._joint_target.copy_(target)
+
+    def _apply_action(self) -> None:
+        self.robot.actuators.target_command.set_position_index(value=self._joint_target, joint_ids=self._joint_ids)
+
+    def _init_tool_clearance(self, subcell_shape: tuple[int, int]) -> None:
+        self._subcell_centers = heightmap_cell_centers(self._bed_x, self._bed_y, subcell_shape, device=self.device)
+        self._subcell_half_size = self.surface.new_tensor(
+            (
+                (self._bed_x[1] - self._bed_x[0]) / (2 * subcell_shape[1]),
+                (self._bed_y[1] - self._bed_y[0]) / (2 * subcell_shape[0]),
+            )
+        )
+        shaft_z, shaft_radius, shaft_height = SHAPER_SHAFT
+        plate_z, plate_radius, plate_height = SHAPER_PLATE
+        self._shaper_center_z = self.surface.new_tensor(
+            (SHAPER_PAD_RADIUS, shaft_z - SHAPER_TCP[2], plate_z - SHAPER_TCP[2])
+        )
+        self._shaper_axes = torch.tensor((1, 2, 2), dtype=torch.long, device=self.device)
+        self._shaper_radius = self.surface.new_tensor((SHAPER_PAD_RADIUS, shaft_radius, plate_radius))
+        self._shaper_half_length = self.surface.new_tensor((SHAPER_PAD_LENGTH, shaft_height, plate_height)) * 0.5
+
+    def _shaper_clearance(
+        self, pose_e: torch.Tensor | None = None, *, tops: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Lower bound on vertical separation from sand beneath each tool component, in meters."""
+        tip, quaternion = (self.tool_pose_e if pose_e is None else pose_e).split((3, 4), dim=-1)
+        rotation = matrix_from_quat(quaternion)
+        up = rotation[:, :, 2]
+        centers = tip[:, None] + self._shaper_center_z[None, :, None] * up[:, None]
+        # The round pad has its long axis along tool Y. Both cylinders run along tool Z.
+        vertical = rotation[:, 2, self._shaper_axes].abs()
+        horizontal = (1.0 - vertical.square()).clamp_min(0.0).sqrt()
+        radial_z = torch.cat((torch.ones_like(horizontal[:, :1]), horizontal[:, 1:]), dim=1)
+        bottom = centers[:, :, 2] - self._shaper_half_length * vertical - self._shaper_radius * radial_z
+        # Each disk encloses the full XY projection. Include grain radius and the requested
+        # gap in XY so grains beside a nearly horizontal tool also prevent a false clearance.
+        radius = self._shaper_radius + self._shaper_half_length * horizontal + self._particle_radius + _SHAPER_CLEARANCE
+        # Clamping is distance-contracting. Using it for both exterior grains and the tool
+        # preserves possible contacts in the edge bins, including just outside the tray.
+        lower = self._subcell_centers[0, 0] - self._subcell_half_size
+        upper = self._subcell_centers[-1, -1] + self._subcell_half_size
+        xy = centers[..., :2].clamp(min=lower, max=upper)
+        to_cell = ((xy[:, :, None, None] - self._subcell_centers).abs() - self._subcell_half_size).clamp_min(0.0)
+        inside = to_cell.square().sum(-1) <= radius[:, :, None, None].square()
+        if tops is None:
+            tops = self._depth_layers.amax(1)
+        local_top = torch.where(inside, tops[:, None], 0.0).amax((2, 3)) + self._bed_floor_z
+        return (bottom - local_top).amin(1)
+
+
+class FrankaSandShapeEnv(FrankaShaperArm, DirectRLEnv):
     """Excavate a target heightmap with seven Panda joint position commands.
 
     Heights are measured in meters above the fixed tray floor.
@@ -90,21 +188,8 @@ class FrankaSandShapeEnv(DirectRLEnv):
                 raise RuntimeError("Bounded sand shaping requires the native Newton MPM working-set build.")
             self.cfg.sim.physics.solver_cfg.entries[1].solver_cfg.reuse_grid_topology = False
         super()._init_sim(render_mode, **kwargs)
-        self.robot = self.scene["robot"]
+        self._init_arm()
         self.media = self.scene["media"]
-        joint_ids, _ = self.robot.find_joints(ARM_JOINT_NAMES, preserve_order=True)
-        self._joint_ids = torch.tensor(joint_ids, dtype=torch.int32, device=self.device)
-        self._flange_id = self.robot.find_bodies(FLANGE_LINK)[0][0]
-        self._joint_limits = self.robot.data.soft_joint_pos_limits.torch[:, self._joint_ids]
-        self._home_joints = self.robot.data.default_joint_pos.torch[:, self._joint_ids].clone()
-        self._joint_target = self._home_joints.clone()
-        self._tool_rotation = torch.tensor(SHAPER_ROT, device=self.device).expand(self.num_envs, -1)
-        contact_point = torch.tensor(SHAPER_TCP, device=self.device).expand(self.num_envs, -1)
-        self._tool_offset = torch.tensor(SHAPER_OFFSET, device=self.device) + quat_apply(
-            self._tool_rotation, contact_point
-        )
-
-        self._actions = torch.zeros((self.num_envs, self.cfg.action_space), device=self.device)
         self._backend = self.sim.backend_manager.backend
         self._coupled = self._backend.solver
         self._mpm = self._coupled.solver(MPM_ENTRY)
@@ -275,18 +360,7 @@ class FrankaSandShapeEnv(DirectRLEnv):
         rows, cols = self.cfg.heightmap_shape
         subcell_shape = (2 * rows, 2 * cols)
         self._depth_layers = self.surface.new_zeros((self.num_envs, 2, *subcell_shape))
-        self._subcell_centers = heightmap_cell_centers(self._bed_x, self._bed_y, subcell_shape, device=self.device)
-        self._subcell_half_size = self.surface.new_tensor(
-            ((self._bed_x[1] - self._bed_x[0]) / (4 * cols), (self._bed_y[1] - self._bed_y[0]) / (4 * rows))
-        )
-        shaft_z, shaft_radius, shaft_height = SHAPER_SHAFT
-        plate_z, plate_radius, plate_height = SHAPER_PLATE
-        self._shaper_center_z = self.surface.new_tensor(
-            (SHAPER_PAD_RADIUS, shaft_z - SHAPER_TCP[2], plate_z - SHAPER_TCP[2])
-        )
-        self._shaper_axes = torch.tensor((1, 2, 2), dtype=torch.long, device=self.device)
-        self._shaper_radius = self.surface.new_tensor((SHAPER_PAD_RADIUS, shaft_radius, plate_radius))
-        self._shaper_half_length = self.surface.new_tensor((SHAPER_PAD_LENGTH, shaft_height, plate_height)) * 0.5
+        self._init_tool_clearance(subcell_shape)
         self._shape_regions = torch.zeros(
             (self.num_envs, 3, *self.cfg.heightmap_shape), dtype=torch.bool, device=self.device
         )
@@ -585,39 +659,6 @@ class FrankaSandShapeEnv(DirectRLEnv):
         self._shape_from_bank[env_ids[rows]] = True
         return rows, sampler.indices.torch[env_ids[rows]].long()
 
-    @property
-    def tool_pose_e(self) -> torch.Tensor:
-        """Tool contact-point position and XYZW orientation in each tray frame."""
-        flange = self.robot.data.body_link_pose_w.torch[:, self._flange_id]
-        position, rotation = combine_frame_transforms(
-            flange[:, :3] - self.scene.env_origins, flange[:, 3:7], self._tool_offset, self._tool_rotation
-        )
-        return torch.cat((position, rotation), dim=-1)
-
-    def _pre_physics_step(self, actions: torch.Tensor) -> None:
-        actions = actions.clamp(-1.0, 1.0)
-        self._actions.copy_(actions)
-        joints = self.robot.data.joint_pos.torch[:, self._joint_ids]
-        lower, upper = self._joint_limits.unbind(dim=-1)
-        if self.cfg.joint_position_step > 0.0:
-            target = joints + actions * self.cfg.joint_position_step
-        else:
-            scale = torch.where(actions >= 0.0, upper - self._home_joints, self._home_joints - lower)
-            target = self._home_joints + actions * scale
-        target = (joints + (target - joints).clamp(-0.08, 0.08)).clamp(lower, upper)
-        if self.cfg.tool_speed_limit:
-            # Scale the joint step using the linearized motion bound for any point on the tool.
-            jacobian = self.robot.data.body_link_jacobian_w.torch[:, self._flange_id - 1, :, self._joint_ids]
-            delta = target - joints
-            motion = (jacobian @ delta[..., None]).squeeze(-1)
-            distance = motion[:, :3].norm(dim=-1) + SHAPER_FLANGE_RADIUS * motion[:, 3:].norm(dim=-1)
-            scale = (self.cfg.tool_speed_limit * self.step_dt / distance.clamp_min(1.0e-6)).clamp_max(1.0)
-            target = (joints + scale[:, None] * delta).clamp(lower, upper)
-        self._joint_target.copy_(target)
-
-    def _apply_action(self) -> None:
-        self.robot.actuators.target_command.set_position_index(value=self._joint_target, joint_ids=self._joint_ids)
-
     def _hold(self, steps: int) -> None:
         manager = self.sim.backend_manager
         guarded = getattr(self._mpm, "step_status", None) is not None
@@ -768,31 +809,6 @@ class FrankaSandShapeEnv(DirectRLEnv):
             self._set_pattern_stage(advance)
             self._refresh_pattern_errors(advance)
 
-    def _shaper_clearance(self) -> torch.Tensor:
-        """Lower bound on vertical separation from sand beneath each tool component, in meters."""
-        tip, quaternion = self.tool_pose_e.split((3, 4), dim=-1)
-        rotation = matrix_from_quat(quaternion)
-        up = rotation[:, :, 2]
-        centers = tip[:, None] + self._shaper_center_z[None, :, None] * up[:, None]
-        # The round pad has its long axis along tool Y. Both cylinders run along tool Z.
-        vertical = rotation[:, 2, self._shaper_axes].abs()
-        horizontal = (1.0 - vertical.square()).clamp_min(0.0).sqrt()
-        radial_z = torch.cat((torch.ones_like(horizontal[:, :1]), horizontal[:, 1:]), dim=1)
-        bottom = centers[:, :, 2] - self._shaper_half_length * vertical - self._shaper_radius * radial_z
-        # Each disk encloses the full XY projection. Include grain radius and the requested
-        # gap in XY so grains beside a nearly horizontal tool also prevent a false clearance.
-        radius = self._shaper_radius + self._shaper_half_length * horizontal + self._particle_radius + _SHAPER_CLEARANCE
-        # Clamping is distance-contracting. Using it for both exterior grains and the tool
-        # preserves possible contacts in the edge bins, including just outside the tray.
-        lower = self._subcell_centers[0, 0] - self._subcell_half_size
-        upper = self._subcell_centers[-1, -1] + self._subcell_half_size
-        xy = centers[..., :2].clamp(min=lower, max=upper)
-        to_cell = ((xy[:, :, None, None] - self._subcell_centers).abs() - self._subcell_half_size).clamp_min(0.0)
-        inside = to_cell.square().sum(-1) <= radius[:, :, None, None].square()
-        tops = self._depth_layers.amax(1)
-        local_top = torch.where(inside, tops[:, None], 0.0).amax((2, 3)) + self._bed_floor_z
-        return (bottom - local_top).amin(1)
-
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         self.extras.pop("log", None)
         self._update_surface()
@@ -837,7 +853,7 @@ class FrankaSandShapeEnv(DirectRLEnv):
         finally:
             self._auto_reset = False
 
-    def _reset_idx(self, env_ids: Sequence[int]) -> None:
+    def _log_shape_reset(self, env_ids: Sequence[int]) -> None:
         bank = self._shape_reset_bank
         if self.common_step_counter:
             errors = self.surface_error[env_ids]
@@ -898,6 +914,10 @@ class FrankaSandShapeEnv(DirectRLEnv):
                         ),
                     }
                 )
+
+    def _reset_idx(self, env_ids: Sequence[int]) -> None:
+        self._log_shape_reset(env_ids)
+        bank = self._shape_reset_bank
         super()._reset_idx(env_ids)
         joints = self.robot.data.default_joint_pos.torch[env_ids]
         joint_velocities = self.robot.data.default_joint_vel.torch[env_ids]
