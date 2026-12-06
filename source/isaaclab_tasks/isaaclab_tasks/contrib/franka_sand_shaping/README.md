@@ -124,9 +124,48 @@ The first design covers two elbows and a fork. The wider design varies both cont
 locations and excludes nearly parallel strokes. For that experiment, run `collect_wide.py`
 with the initial training partition and fit either the joint-reference model or the
 auxiliary-landmark model in `fit_waypoints.py`. Landmark labels are used during training.
-Their geometry is inferred from the requested shape during playback. For native adaptation,
-`fit_transfer.py` takes the selected height-field actor and disjoint MPM demonstration
-shards. Evaluate the original and adapted checkpoints against the same native goal maps.
+At playback the actor reconstructs the requested absolute surface from the measured
+height and signed residual, then uses it with episode phase to predict joint references.
+
+For the wider native adaptation, place the 7,680-example height-field checkpoint
+(`height-wide-7680.pt`) and the two native demonstration archives in `$study`.
+The fitter reads the elbow/fork and wider collections together. It uses case-ID
+blocks 0 and 4 for training and blocks 1 and 5 for validation (block size 100,000).
+The reported fit used the CPU with 12,000 updates, selecting the lowest validation
+loss. CUDA graph capture is available with `--device cuda:0`.
+
+```bash
+mkdir -p "$study/composed" "$study/wide"
+tar -xf "$study/native-composed-demonstrations.tar" -C "$study/composed"
+tar -xf "$study/native-wide-demonstrations.tar" -C "$study/wide"
+uv run --no-sync python "$recipes/fit_landmark_transfer.py" --device cpu \
+  --checkpoint "$study/height-wide-7680.pt" \
+  --shards "$study"/composed/shard-*/*.npz "$study"/wide/shard-*/*.npz --output "$study/native-wide"
+```
+
+To replay the same four held-out oblique goals with the original and adapted actors,
+set `targets` to the wide **native MPM** `heldout_surfaces.npz` and use the same dense
+snapshot (`$bed`) in both commands. The native scorer uses 160,000 particle slots, a
+66,000-particle tool footprint, sparse-grid reserves of 32,768/2,048/64/32 and 32,768
+rigid contact nodes per tray. An episode uses seven incremental joint-position actions.
+The shuffled control permutes goals within each batch of four.
+
+```bash
+targets="$study/targets/wide/heldout_surfaces.npz"
+ids=(600000 600001 600002 600003)
+uv run --no-sync python "$recipes/score_composed.py" --model MPM --flat-state "$bed" \
+  --targets "$targets" --case-ids "${ids[@]}" --checkpoint "$study/height-wide-7680.pt" \
+  --conditions policy --output "$study/zero-shot"
+uv run --no-sync python "$recipes/score_composed.py" --model MPM --flat-state "$bed" \
+  --targets "$targets" --case-ids "${ids[@]}" --checkpoint "$study/native-wide/native.pt" \
+  --conditions policy shuffled zero teacher --output "$study/adapted"
+```
+
+For the parallel panel, use the native wide `parallel_surfaces.npz` and IDs beginning
+at 700000. For the original elbows/forks, run `fit_transfer.py` with `height-composed.pt`
+and only the composed shards, then evaluate against the composed `heldout_surfaces.npz`
+with IDs beginning at 200000. The scorer reads both pretrained and online SAC actor
+dimensions directly from checkpoint weights.
 
 The separate four-contact benchmark gives an interpolation controller one final
 height map spanning two sides of the tray. It processes the sides in order and

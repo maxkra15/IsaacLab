@@ -41,35 +41,56 @@ def main():
     )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    bed_hash = hashlib.sha256(args.flat_state.read_bytes()).hexdigest()
     with np.load(args.targets) as data:
         case_ids = data["case_id"]
-        if args.case_ids is None:
-            rows = np.arange(len(case_ids))
-        else:
-            rows = np.array([np.flatnonzero(case_ids == x).item() for x in args.case_ids])
-        if len(rows) != len(set(rows)):
-            parser.error("Duplicate selected cases.")
+        if len(np.unique(case_ids)) != len(case_ids):
+            parser.error("The target archive contains duplicate case IDs.")
+        by_id = {int(case): row for row, case in enumerate(case_ids)}
+        selected = list(by_id) if args.case_ids is None else args.case_ids
+        if len(set(selected)) != len(selected) or not set(selected).issubset(by_id):
+            parser.error("Use distinct --case-ids present in the selected target archive.")
+        if "shuffled" in args.conditions and len(selected) < 2:
+            parser.error("The shuffled control needs at least two different goals.")
+        rows = np.array([by_id[case] for case in selected], dtype=np.intp)
         ids, targets, design = (
             torch.as_tensor(data[k][rows], device="cuda:0") for k in ("case_id", "target", "design")
         )
         first_pass = torch.as_tensor(data["first_pass_surface"][rows], device="cuda:0")
-        if (
-            "flat_state_sha256" in data
-            and str(data["flat_state_sha256"]) != hashlib.sha256(args.flat_state.read_bytes()).hexdigest()
-        ):
+        if "flat_state_sha256" in data and str(data["flat_state_sha256"]) != bed_hash:
             parser.error("Use the settled flat bed that generated the physical targets.")
     job = "IsaacContrib-Franka-SandShape-" + args.model
     cfg = parse_env_cfg(job, device="cuda:0", num_envs=len(ids))
     cfg.seed, cfg.flat_state_file = 42, str(args.flat_state.resolve())
     cfg.require_pass_progress = not args.whole_bed_only
+    if args.model == "MPM":
+        cfg.window_particle_capacity = 160_000
+        cfg.footprint_capacity = 66_000
+        cfg.sparse_reserve_per_world = (32_768, 2_048, 64, 32)
+        cfg.rigid_contact_nodes_per_tray = 32_768
     runner_cfg = load_cfg_from_registry(job, "rsl_rl_cfg_entry_point")
     runner_cfg.device = cfg.sim.device
-    metadata = torch.load(args.checkpoint, map_location="cpu", weights_only=True).get("infos") or {}
-    if "actor_hidden_dims" in metadata:
-        runner_cfg.actor.hidden_dims = metadata["actor_hidden_dims"]
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    metadata = checkpoint.get("infos") or {}
+    if metadata.get("flat_state_sha256", bed_hash) != bed_hash:
+        parser.error("Use the measured flat bed associated with the checkpoint.")
+    # Online SAC checkpoints may omit experiment metadata. The final linear layer is the action distribution.
+    layers = sorted(
+        (int(key.split(".")[1]), weight.shape[0])
+        for key, weight in checkpoint["actor_state_dict"].items()
+        if key.startswith("mlp.") and key.endswith(".weight")
+    )
+    runner_cfg.actor.hidden_dims = [width for _, width in layers[:-1]]
+    if not runner_cfg.actor.hidden_dims:
+        parser.error("The checkpoint has no hidden MLP layers.")
+    if "actor_hidden_dims" in metadata and list(metadata["actor_hidden_dims"]) != runner_cfg.actor.hidden_dims:
+        parser.error("The recorded actor architecture is inconsistent with its MLP weights.")
+    del checkpoint
     summary = {
         "checkpoint_sha256": hashlib.sha256(args.checkpoint.read_bytes()).hexdigest(),
         "model": args.model,
+        "actor_hidden_dims": runner_cfg.actor.hidden_dims,
+        "flat_state_sha256": bed_hash,
         "whole_bed_only": args.whole_bed_only,
     }
     with launch_simulation(cfg, {"headless": True, "visualizer": "none"}), gym.make(job, cfg=cfg) as game:
