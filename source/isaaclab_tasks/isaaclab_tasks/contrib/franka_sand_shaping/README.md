@@ -104,6 +104,28 @@ Use `pack_surface_observation` to combine the returned height and validity raste
 deformations. A wrist view can use the same grid with time-aligned arm kinematics and a calibrated hand–eye
 transform. Synchronized joint state and the reference actually sent to the servo supply the proprioception.
 
+For a demonstration initialization, collect each pre-action observation by replaying a measured
+training trajectory in the simulator. Each label is the next absolute joint reference. This student
+pools the three map channels to 14 × 16 and includes the actual previous servo reference. Add
+`--recurrent` to the fitter for a GRU. Freeze a checkpoint before scoring held-out goals.
+
+```bash
+recipes=scripts/benchmarks/soil_shaping
+camera=(--hz 15 --camera-position 0.51 0.0 0.85)
+uv run --no-sync python "$recipes/rollout_feedback.py" "$train" --flat-state "$bed" "${camera[@]}" \
+  --record --output "$study/train.pt"
+uv run --no-sync python "$recipes/rollout_feedback.py" "$validation" --flat-state "$bed" "${camera[@]}" \
+  --record --output "$study/validation.pt"
+uv run --no-sync python "$recipes/feedback_student.py" --train "$study/train.pt" \
+  --validation "$study/validation.pt" --output "$study/student"
+uv run --no-sync python "$recipes/rollout_feedback.py" "$heldout" --flat-state "$bed" "${camera[@]}" \
+  --checkpoint "$study/student/feedback.pt" --duration 8 --output "$study/scores.npz"
+```
+
+Here `train`, `validation` and `heldout` identify independent measured workspace archives as described
+below. A known initial scan is sufficient to express a signed request as an absolute target. The actor
+has access to the same goal throughout the trial. Score `--hold` on the same targets as a control.
+
 ### Learn a short forward stroke from achieved surfaces
 
 On the same settled 6 mm, two-particles-per-voxel-edge snapshot, the warm-start experiment generates 256 physical strokes in the height-field model. Strokes start within 5 mm of the tool, turn up to 21.6° from forward, and travel 3.2–7.3 cm at depths of 6–16 mm. The demonstrator uses resolved-rate IK. The student receives the resulting surface as its goal. It learns seven joint references from the goal and episode phase, with joint tracking feedback in the native SAC actor. This tests a flat-bed motion primitive. The separate fork/corner evaluation tests transfer beyond the demonstrated family.
