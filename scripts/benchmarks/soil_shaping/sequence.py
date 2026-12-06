@@ -23,6 +23,22 @@ from isaaclab_rl.entrypoints.backends.runner_rsl_rl import create_rsl_rl_runner,
 from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry, parse_env_cfg
 
 
+def interpolate_joint_references(library, requested, region):
+    """Interpolate reference joint trajectories using the requested change in one half of the bed."""
+    surfaces, references = library
+    goal = requested.flatten(1)
+    # Compute pairwise distances without constructing a [tray, demonstration, pixel] tensor.
+    distance = torch.cdist(goal, surfaces, compute_mode="donot_use_mm_for_euclid_dist")
+    nearest = distance.topk(min(16, len(surfaces)), largest=False).indices
+    difference = (surfaces[nearest] - goal[:, None]) * region.flatten(1)[:, None]
+    gram = difference @ difference.mT
+    diagonal = gram.diagonal(dim1=1, dim2=2)
+    diagonal.add_(0.01 * diagonal.mean(1, keepdim=True).clamp_min(1e-10))
+    weights = torch.linalg.solve(gram, torch.ones_like(gram[:, :, 0])).clamp_min(0)
+    weights /= weights.sum(1, keepdim=True).clamp_min(1e-12)
+    return (weights[:, :, None, None] * references[nearest]).sum(1)
+
+
 @torch.no_grad()
 def rollout(
     game,
@@ -34,6 +50,8 @@ def rollout(
     collect=False,
     goal_frame="flat-relative",
     surface_input="live",
+    separated=False,
+    library=None,
 ):
     env = game.unwrapped
     game.reset()
@@ -44,20 +62,39 @@ def rollout(
     assign(env, flat + 0.10)
     invalid = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     stages = []
+    horizon = 238 if separated else 216
     for stage, design in enumerate(designs):
         inputs, labels = [], []
         at_start = env.surface.clone()
         if condition == "teacher":
-            rotation, path = composed_path(env, design, home=home)
+            anchor = home.clone()
+            if separated:
+                side = ((torch.arange(env.num_envs, device=env.device) % 2) * 2 - 1) if collect else 2 * stage - 1
+                anchor[:, 1] += side * (0.082 + 0.016 * design[:, 9])
+            rotation, path = composed_path(env, design, home=anchor)
+            if separated:
+                # Demonstrate a return to the neutral tool pose. This return is learned along with the two contacts.
+                neutral = home[:, :3].clone()
+                neutral[:, 2] += 0.028
+                path[-1] = (216, neutral)
+                path.append((horizon, neutral))
+
             path[0] = (0, env.tool_pose_e[:, :3].clone())
         else:
-            next_goal = references[stage]["target"]
+            next_goal = references[-1 if separated else stage]["target"]
             if condition == "wrong-second" and stage == 1:
                 next_goal = next_goal.roll(1, 0)
             # Recenter the observed absolute target once per stage so the primitive receives the remaining change
             # relative to its flat-bed training reference. The measured soil and joint state persist across stages.
             command = flat + (next_goal - at_start) if goal_frame == "flat-relative" else next_goal
-        for step in range(1, 217):
+            if separated:
+                # Process the negative and positive tray halves of the one user-specified final map in order.
+                positive = env._cells[None, :, :, 1] >= home[:, 1, None, None]
+                region = positive if stage == 1 else ~positive
+                command = flat + (next_goal - flat) * region
+            if library is not None:
+                joint_targets = interpolate_joint_references(library, command - flat, region)
+        for step in range(1, horizon + 1):
             if condition == "teacher":
                 action = demonstration_action(env, rotation, path, None, step)
                 if collect:
@@ -67,6 +104,8 @@ def rollout(
                     labels.append(action)
             elif condition == "hold-second" and stage == 1:
                 action = torch.zeros_like(env._actions)
+            elif library is not None:
+                action = ((joint_targets[:, step - 1] - env._joint_target) / env.cfg.joint_position_step).clamp(-1, 1)
             else:
                 x = env._get_observations()["policy"]
                 x[:, -2 * pixels - 1] = 1.0 - (step - 1) / 240
@@ -74,7 +113,7 @@ def rollout(
                 x[:, -2 * pixels : -pixels] = (observed_surface / 0.05).flatten(1)
                 x[:, -pixels:] = ((command - observed_surface) / 0.02).flatten(1)
                 action = act(actor, x)
-            previous = env.surface.clone() if step == 216 else None
+            previous = env.surface.clone() if step == horizon else None
             _, _, terminated, timeout, _ = game.step(action)
             invalid |= terminated | timeout
             if step == 117:
@@ -118,6 +157,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flat-state", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument(
+        "--library",
+        type=Path,
+        help="Condition a local linear interpolation of learned trajectories on the requested map.",
+    )
+    parser.add_argument(
+        "--save-library",
+        action="store_true",
+        help="Store achieved maps and demonstration joint references for the interpolation control.",
+    )
+    parser.add_argument(
+        "--separated",
+        action="store_true",
+        help="Train single two-pass requests on either side; split one final map for four-pass evaluation.",
+    )
     parser.add_argument("--train", action="store_true", help="Fit on measured flat and disturbed stages.")
     parser.add_argument("--updates", type=int, default=96000)
     parser.add_argument("--goal-frame", choices=("flat-relative", "absolute"), default="flat-relative")
@@ -126,9 +180,12 @@ def main():
     parser.add_argument("--fresh", action="store_true", help="Use a distinct pair of test case blocks.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cases", type=int, default=12)
+    parser.add_argument("--case-offset", type=int, default=0, help="Advance within the chosen design partition.")
     args = parser.parse_args()
-    if not 2 <= args.cases <= 1000:
-        parser.error("The shuffled-goal comparison requires between two and 1000 cases.")
+    if not 2 <= args.cases <= 4096:
+        parser.error("The shuffled-goal comparison requires between two and 4096 cases.")
+    if (args.library or args.save_library) and not args.separated:
+        parser.error("The interpolation control uses the separated target protocol.")
     args.output.mkdir(parents=True, exist_ok=True)
     task = "IsaacContrib-Franka-SandShape-HeightField"
     cfg = parse_env_cfg(task, device="cuda:0", num_envs=args.cases)
@@ -136,8 +193,10 @@ def main():
     cfg.seed, cfg.episode_length_s = 42, 18.0
     agent_cfg = load_cfg_from_registry(task, "rsl_rl_cfg_entry_point")
     agent_cfg.device = cfg.sim.device
-    ids = torch.arange(args.cases)
-    if not args.train and args.checkpoint is None:
+    if not 0 <= args.case_offset <= 10000 - args.cases:
+        parser.error("Choose a case range within the prespecified partition.")
+    ids = torch.arange(args.cases) + args.case_offset
+    if not args.train and args.checkpoint is None and args.library is None:
         parser.error("Evaluation requires a checkpoint.")
     if args.train:
         stage_ids = (35000 + ids, 55000 + (ids * 251).remainder(40001))
@@ -150,17 +209,28 @@ def main():
     result = {
         "checkpoint_sha256": hashlib.sha256(args.checkpoint.read_bytes()).hexdigest() if args.checkpoint else None,
         "stage_case_ids": [i.tolist() for i in stage_ids],
-        "controls_per_stage": 216,
+        "controls_per_stage": 238 if args.separated else 216,
         "goal_frame": args.goal_frame,
         "surface_input": args.surface_input,
+        "separated": args.separated,
+        "library_sha256": hashlib.sha256(args.library.read_bytes()).hexdigest() if args.library else None,
     }
     with launch_simulation(cfg, {"headless": True, "visualizer": "none"}), gym.make(task, cfg=cfg) as game:
         runner = create_rsl_rl_runner(wrap_rsl_rl_env(game, agent_cfg), agent_cfg, inference=True)
         if args.checkpoint:
             runner.load(str(args.checkpoint), load_cfg={"actor": True}, map_location=cfg.sim.device)
         actor = runner.get_inference_policy(device=cfg.sim.device)
+        library = None
+        if args.library:
+            with np.load(args.library, allow_pickle=False) as data:
+                if str(data["flat_state_sha256"]) != hashlib.sha256(args.flat_state.read_bytes()).hexdigest():
+                    raise ValueError("The joint trajectory library uses a different settled bed.")
+                library = tuple(torch.as_tensor(data[key], device=cfg.sim.device) for key in ("delta", "references_q"))
         designs = [design_cases(i, cfg.sim.device) for i in stage_ids]
-        refs = rollout(game, designs, collect=args.train, surface_input=args.surface_input)
+        if args.train and args.separated:
+            designs = designs[:1]
+            result["stage_case_ids"] = result["stage_case_ids"][:1]
+        refs = rollout(game, designs, collect=args.train, surface_input=args.surface_input, separated=args.separated)
         if args.train:
             good = ~refs[-1]["invalid"]
             for ref in refs:
@@ -168,14 +238,33 @@ def main():
                 good &= (ref["target"] - ref["initial_surface"]).abs().mean((1, 2)) >= 0.000015
             inputs = torch.cat([r.pop("x")[good] for r in refs])
             labels = torch.cat([r.pop("y")[good] for r in refs])
+            if args.save_library:
+                delta = (refs[0]["target"] - refs[0]["initial_surface"])[good].flatten(1)
+                q = inputs[:, :, :7] + game.unwrapped.cfg.joint_position_step * (inputs[:, :, 14:21] + labels)
+                np.savez_compressed(
+                    args.output / "trajectories.npz",
+                    delta=delta.cpu().numpy(),
+                    references_q=q.cpu().numpy(),
+                    flat_state_sha256=hashlib.sha256(args.flat_state.read_bytes()).hexdigest(),
+                    case_id=stage_ids[0].to(good.device)[good].cpu().numpy(),
+                )
+                if args.updates == 0:
+                    return
             loss, _ = fit_phase_policy(
-                actor, inputs, labels, game.unwrapped, args.updates, anneal=True, observe_surface=True
+                actor,
+                inputs,
+                labels,
+                game.unwrapped,
+                args.updates,
+                anneal=True,
+                observe_surface=not args.separated,
+                wide=args.separated,
             )
             result.update(
                 valid_pairs=int(good.sum()),
                 loss=loss,
                 updates=args.updates,
-                surface_feedback=True,
+                surface_feedback=not args.separated,
                 goal_frame="absolute",
             )
             path = args.output / "model_0.pt"
@@ -189,7 +278,15 @@ def main():
                 refs
                 if condition == "teacher"
                 else rollout(
-                    game, designs, actor, refs, condition, goal_frame=args.goal_frame, surface_input=args.surface_input
+                    game,
+                    designs,
+                    actor,
+                    refs,
+                    condition,
+                    goal_frame=args.goal_frame,
+                    surface_input=args.surface_input,
+                    separated=args.separated,
+                    library=library,
                 )
             )
             arrays = {"case_id": ids.numpy()}

@@ -127,3 +127,18 @@ auxiliary-landmark model in `fit_waypoints.py`. Landmark labels are used during 
 Their geometry is inferred from the requested shape during playback. For native adaptation,
 `fit_transfer.py` takes the selected height-field actor and disjoint MPM demonstration
 shards. Evaluate the original and adapted checkpoints against the same native goal maps.
+
+The separate four-contact benchmark gives an interpolation controller one final
+height map spanning two sides of the tray. It processes the sides in order and
+interpolates measured two-contact joint trajectories from a train-only library.
+The arm and soil remain in their physical state across the goal switch. The
+`wrong-second` and `hold-second` conditions use the same final targets.
+
+```bash
+uv run --no-sync python "$recipes/sequence.py" --flat-state "$bed" --separated --fresh \
+  --cases 48 --case-offset 300 --library "$study/four-contact-library.npz" --output "$study/four-contact"
+```
+
+The [policy release](https://github.com/maxkra15/IsaacLab/releases/tag/franka-soil-composition-v1)
+provides the library and neural checkpoints. The [experiment report](https://maxkra15.github.io/reports/2026-12-06-franka-composed-soil/)
+includes matched successes, failures, physical endpoint maps, and rollout videos.
