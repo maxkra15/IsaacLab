@@ -178,6 +178,31 @@ uv run --no-sync python "$recipes/sequence.py" --flat-state "$bed" --separated -
   --cases 48 --case-offset 300 --library "$study/four-contact-library.npz" --output "$study/four-contact"
 ```
 
+The neural four-contact policy predicts both seven-joint trajectories from the initial
+and desired final surfaces. It uses one continuous bed for 476 control steps.
+The demonstrations make two contacts on each side in a fixed order. At inference
+the policy uses the full goal map and joint-position control.
+
+```bash
+uv run --no-sync python "$recipes/four_contact.py" collect --split train --flat-state "$bed" \
+  --cases 8192 --batch-size 256 --output "$study/four-train"
+uv run --no-sync python "$recipes/four_contact.py" fit --dataset "$study/four-train/four-contact-train.npz" \
+  --updates 80000 --output "$study/four-fit"
+uv run --no-sync python "$recipes/four_contact.py" evaluate --split validation --flat-state "$bed" \
+  --cases 64 --offset 91 --checkpoint "$study/four-fit"/four-*.pt --output "$study/four-validation"
+```
+
+Rank checkpoints by full completions, then second-half and first-half completions.
+Choose the earliest checkpoint on an exact tie. For
+the held-out replay, set `--split heldout --cases 64 --offset 900` and pass only
+the selected checkpoint. For MPM transfer, use `collect --model MPM --batch-size 4`
+with disjoint `--split train` and `--split validation` offsets across workers. Use
+the same indices for the paired height-field training trajectories. Point
+`fit_four_contact_transfer.py --native-shards` to the directory containing the
+worker folders named `shard-*`, and pass `--height-checkpoint`, `--height-trajectories`
+and `--output`. Compare both policies in `evaluate --model MPM` on identical
+held-out cases, using four trays per invocation.
+
 The [policy release](https://github.com/maxkra15/IsaacLab/releases/tag/franka-soil-composition-v1)
 provides the library and neural checkpoints. The [experiment report](https://maxkra15.github.io/reports/2026-12-06-franka-composed-soil/)
 includes matched successes, failures, physical endpoint maps, and rollout videos.

@@ -52,6 +52,8 @@ def rollout(
     surface_input="live",
     separated=False,
     library=None,
+    joint_planner=None,
+    record_joint_targets=False,
 ):
     env = game.unwrapped
     game.reset()
@@ -64,7 +66,7 @@ def rollout(
     stages = []
     horizon = 238 if separated else 216
     for stage, design in enumerate(designs):
-        inputs, labels = [], []
+        inputs, labels, recorded_targets = [], [], []
         at_start = env.surface.clone()
         if condition == "teacher":
             anchor = home.clone()
@@ -84,16 +86,19 @@ def rollout(
             next_goal = references[-1 if separated else stage]["target"]
             if condition == "wrong-second" and stage == 1:
                 next_goal = next_goal.roll(1, 0)
-            # Recenter the observed absolute target once per stage so the primitive receives the remaining change
-            # relative to its flat-bed training reference. The measured soil and joint state persist across stages.
-            command = flat + (next_goal - at_start) if goal_frame == "flat-relative" else next_goal
-            if separated:
-                # Process the negative and positive tray halves of the one user-specified final map in order.
-                positive = env._cells[None, :, :, 1] >= home[:, 1, None, None]
-                region = positive if stage == 1 else ~positive
-                command = flat + (next_goal - flat) * region
-            if library is not None:
-                joint_targets = interpolate_joint_references(library, command - flat, region)
+            if joint_planner is not None:
+                joint_targets = joint_planner(next_goal - flat, stage)
+            else:
+                # Recenter the observed absolute target once per stage so the primitive receives the remaining change
+                # relative to its flat-bed training reference. The measured soil and joint state persist across stages.
+                command = flat + (next_goal - at_start) if goal_frame == "flat-relative" else next_goal
+                if separated:
+                    # Process the negative and positive tray halves of the one user-specified final map in order.
+                    positive = env._cells[None, :, :, 1] >= home[:, 1, None, None]
+                    region = positive if stage == 1 else ~positive
+                    command = flat + (next_goal - flat) * region
+                if library is not None:
+                    joint_targets = interpolate_joint_references(library, command - flat, region)
         for step in range(1, horizon + 1):
             if condition == "teacher":
                 action = demonstration_action(env, rotation, path, None, step)
@@ -104,7 +109,7 @@ def rollout(
                     labels.append(action)
             elif condition == "hold-second" and stage == 1:
                 action = torch.zeros_like(env._actions)
-            elif library is not None:
+            elif joint_planner is not None or library is not None:
                 action = ((joint_targets[:, step - 1] - env._joint_target) / env.cfg.joint_position_step).clamp(-1, 1)
             else:
                 x = env._get_observations()["policy"]
@@ -115,10 +120,12 @@ def rollout(
                 action = act(actor, x)
             previous = env.surface.clone() if step == horizon else None
             _, _, terminated, timeout, _ = game.step(action)
+            if record_joint_targets:
+                recorded_targets.append(env._joint_target.clone())
             invalid |= terminated | timeout
             if step == 117:
                 first = env.surface.clone()
-        clearance = env._shaper_clearance(tops=env.soil.height)
+        clearance = env._shaper_clearance(tops=None if hasattr(env, "training_window") else env.soil.height)
         settled = (env.surface - previous).abs().amax((1, 2)) <= 0.0015
         stages.append(
             dict(
@@ -130,6 +137,8 @@ def rollout(
                 invalid=invalid.clone(),
             )
         )
+        if record_joint_targets:
+            stages[-1]["joint_targets"] = torch.stack(recorded_targets, 1)
         if collect:
             x = torch.stack(inputs, 1)
             if surface_input == "start":
