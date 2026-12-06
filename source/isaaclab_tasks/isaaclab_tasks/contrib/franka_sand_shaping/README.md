@@ -126,6 +126,17 @@ Here `train`, `validation` and `heldout` identify independent measured workspace
 below. A known initial scan is sufficient to express a signed request as an absolute target. The actor
 has access to the same goal throughout the trial. Score `--hold` on the same targets as a control.
 
+To train a feedforward student on its own visited states, run the 15 Hz aggregation experiment on those
+training and validation archives. The training teacher follows the goal-specific demonstration and caps
+each correction against the current joint reference. The student has the same sensor inputs at training
+and play. Each round mixes the original demonstrations with the accumulated corrective examples.
+The recipe ranks validation checkpoints by invalid episodes and then by final surface error.
+
+```bash
+uv run --no-sync python "$recipes/aggregate_feedback.py" --initial "$study/student/feedback.pt" \
+  --train "$train" --validation "$validation" --flat-state "$bed" --output "$study/aggregate"
+```
+
 ### Learn a short forward stroke from achieved surfaces
 
 On the same settled 6 mm, two-particles-per-voxel-edge snapshot, the warm-start experiment generates 256 physical strokes in the height-field model. Strokes start within 5 mm of the tool, turn up to 21.6° from forward, and travel 3.2–7.3 cm at depths of 6–16 mm. The demonstrator uses resolved-rate IK. The student receives the resulting surface as its goal. It learns seven joint references from the goal and episode phase, with joint tracking feedback in the native SAC actor. This tests a flat-bed motion primitive. The separate fork/corner evaluation tests transfer beyond the demonstrated family.
