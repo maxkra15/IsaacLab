@@ -27,6 +27,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
     torch.manual_seed(601902)
+    # Large cancelling joint-reference biases require IEEE float32 matrix multiplication.
+    torch.set_float32_matmul_precision("highest")
     keys = ("case_id", "prefix", "labels", "initial_surface", "target", "first_pass_surface")
     old = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     bed_hash = old["infos"]["flat_state_sha256"]
@@ -67,7 +69,18 @@ def main():
     # height from surface/0.05 and (target-surface)/0.02 for each physical control step.
     with torch.no_grad():
         map_input = torch.cat((initial / 0.05, (targets - initial) / 0.02), 1)
-        pre = F.linear(prefix, first[:, :base], bias1) + F.linear(map_input, first[:, base:])[:, None]
+        pre = torch.cat(
+            [
+                F.linear(
+                    torch.cat(
+                        (prefix[start : start + 4], map_input[start : start + 4, None].expand(-1, steps, -1)), -1
+                    ),
+                    first,
+                    bias1,
+                )
+                for start in range(0, n, 4)
+            ]
+        )
         skip = F.elu(F.linear(F.elu(pre[:, :, a:]), second[b:, a:], bias2[b:]))
         feedback = F.linear(skip, head[:7, b:], bias3[:7])
         goal_center = targets[train].mean(0)
