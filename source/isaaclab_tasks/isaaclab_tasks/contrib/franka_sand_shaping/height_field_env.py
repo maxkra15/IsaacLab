@@ -59,6 +59,8 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     capture_shape_step: bool = True
     is_finite_horizon = True
     compute_final_obs = True
+    contact_reset_file: str | None = None
+    """Optional bank of achieved targets and measured tool-contact states mixed with flat starts."""
     flat_state_file: str | None = None
     """Use the measured MPM flat surface and arm reset when a matched snapshot is available."""
 
@@ -153,6 +155,20 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             training_goals_file=self.cfg.training_goals_file,
             require_pass_progress=self.cfg.require_pass_progress,
         )
+        self._contact_bank = None
+        if self.cfg.contact_reset_file is not None:
+            if self.cfg.require_pass_progress or self.cfg.training_goals_file:
+                raise ValueError("The contact bank supplies complete paired goals for both flat and contact starts.")
+            if not 0.0 <= self.cfg.reset_bank_probability <= 1.0:
+                raise ValueError("reset_bank_probability must be in [0, 1].")
+            self._contact_bank = self._load_contact_starts(self.cfg.contact_reset_file)
+            self.shape_task.enable_contact_statistics()
+            self.contact_start = self.shape_task.contact_start
+            # Each tray's nth episode draws the same row for flat and contact control experiments,
+            # independently of the order in which other trays finish.
+            sampler = torch.quasirandom.SobolEngine(2, scramble=True, seed=self.cfg.seed or 0)
+            self._contact_draws = sampler.draw_base2(15).to(self.device)
+            self._contact_draw_index = torch.arange(self.num_envs, device=self.device)
         self._previous_surface = self.surface.clone()
         self._map_tip = self.tool_pose_e.clone()
         self._map_graph = None
@@ -181,6 +197,34 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
         self.soil.previous_pose[:, 2] -= self._bed_floor_z
         manager.register_pre_actuator_callback(self._advance_soil)
         manager.register_state_force_callback(self._apply_soil)
+
+    def _load_contact_starts(self, path):
+        with np.load(path, allow_pickle=False) as data:
+            bounds = (*self._bed_x, *self._bed_y, self._bed_floor_z)
+            if not np.allclose(data["bed_bounds"], bounds) or not np.isclose(data["control_dt"], self.step_dt):
+                raise ValueError("The contact bank must use the same tray and control interval.")
+            if not np.allclose(data["flat_surface"], self._initial_surface.cpu().numpy(), atol=1e-6, rtol=0.0):
+                raise ValueError("The contact bank and configured flat snapshot describe different beds.")
+            n = len(data["case_id"])
+            shapes = {
+                "height": self.soil.height.shape[1:],
+                "target": self.surface.shape[1:],
+                "joint_position": (7,),
+                "joint_velocity": (7,),
+                "joint_target": (7,),
+                "action": (7,),
+                "previous_pose": (7,),
+                "reaction": (3,),
+            }
+            bank = {}
+            for name, tail in shapes.items():
+                array = data[name]
+                if not n or array.shape != (n, *tail) or array.dtype != np.float32 or not np.isfinite(array).all():
+                    raise ValueError(f"Invalid physical contact bank array: {name}.")
+                bank[name] = torch.as_tensor(array, device=self.device)
+        if (bank["reaction"][:, 2] <= 0).any() or (bank["height"] < 0).any():
+            raise ValueError("Every bank row must contain physical soil contact and nonnegative column heights.")
+        return bank
 
     def _advance_soil(self):
         wp.launch(
@@ -219,12 +263,10 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
         clear = self._shaper_clearance(pose, tops=self.soil.height) > 0.004
         timeout = self.episode_length_buf >= self.max_episode_length
         reward, success = self.shape_task.advance(self.surface, clear, settled, invalid, timeout)
-        return (
-            reward,
-            success | self.shape_task.invalid,
-            timeout,
-            self.shape_task.metrics(success, self.shape_task.invalid),
-        )
+        metrics = self.shape_task.metrics(success, self.shape_task.invalid)
+        if self._contact_bank is not None:
+            metrics["shape_contact_start"] = self.contact_start.clone()
+        return reward, success | self.shape_task.invalid, timeout, metrics
 
     def _get_dones(self):
         self._map_tip.copy_(self.tool_pose_e)
@@ -257,19 +299,42 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             v = self._initial_arm["joint_velocity"].expand(count, -1).contiguous()
             self._joint_target[ids] = self._initial_arm["joint_target"]
             self._actions[ids] = self._initial_arm["action"]
-        self.robot.write_joint_position_to_sim_index(position=q, joint_ids=self._joint_ids, env_ids=ids)
-        self.robot.write_joint_velocity_to_sim_index(velocity=v, joint_ids=self._joint_ids, env_ids=ids)
+        bank = self._contact_bank
+        if bank is not None:
+            draws = self._contact_draws[self._contact_draw_index[ids] % len(self._contact_draws)]
+            self._contact_draw_index[ids] += self.num_envs
+            rows = (draws[:, 0] * len(bank["height"])).long()
+            contact = draws[:, 1] < self.cfg.reset_bank_probability
+            self.contact_start[ids] = contact
+            q = torch.where(contact[:, None], bank["joint_position"][rows], q)
+            v = torch.where(contact[:, None], bank["joint_velocity"][rows], v)
+            self._joint_target[ids] = torch.where(contact[:, None], bank["joint_target"][rows], self._joint_target[ids])
+            self._actions[ids] = torch.where(contact[:, None], bank["action"][rows], self._actions[ids])
+        self.robot.write_joint_position_to_sim_index(position=q.contiguous(), joint_ids=self._joint_ids, env_ids=ids)
+        self.robot.write_joint_velocity_to_sim_index(velocity=v.contiguous(), joint_ids=self._joint_ids, env_ids=ids)
         self.robot.actuators.target_command.set_position_index(
             value=self._joint_target[ids], joint_ids=self._joint_ids, env_ids=ids
         )
-        self.soil.height[ids] = self._initial_fine
-        self.soil.reaction[ids] = 0.0
-        self.surface[ids] = self._initial_surface
-        self._previous_surface[ids] = self._initial_surface
         pose = self.tool_pose_e
-        self.soil.previous_pose[ids] = pose[ids]
-        self.soil.previous_pose[ids, 2] -= self._bed_floor_z
-        self.shape_task.reset(ids, self.surface, pose[:, :2])
+        previous = pose[ids].clone()
+        previous[:, 2] -= self._bed_floor_z
+        if bank is None:
+            self.soil.height[ids] = self._initial_fine
+            self.soil.reaction[ids] = 0.0
+            self.surface[ids] = self._initial_surface
+            self.soil.previous_pose[ids] = previous
+            self.shape_task.reset(ids, self.surface, pose[:, :2])
+        else:
+            fine = torch.where(contact[:, None, None], bank["height"][rows], self._initial_fine)
+            self.soil.height[ids] = fine
+            self.soil.reaction[ids] = torch.where(contact[:, None], bank["reaction"][rows], 0.0)
+            self.soil.previous_pose[ids] = torch.where(contact[:, None], bank["previous_pose"][rows], previous)
+            h, w = self.cfg.heightmap_shape
+            self.surface[ids] = fine.view(count, h, 2, w, 2).mean((2, 4)) + self._bed_floor_z
+            self.shape_task.case_ids[ids] = rows
+            self.shape_task.family[ids] = 6
+            self.shape_task.reset_target(ids, self.surface[ids], bank["target"][rows])
+        self._previous_surface[ids] = self.surface[ids]
 
     def step(self, action):
         observation, reward, done, timeout, extras = super().step(action)

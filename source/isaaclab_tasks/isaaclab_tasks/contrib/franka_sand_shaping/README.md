@@ -137,6 +137,22 @@ uv run --no-sync python "$recipes/aggregate_feedback.py" --initial "$study/stude
   --train "$train" --validation "$validation" --flat-state "$bed" --output "$study/aggregate"
 ```
 
+### Starting from a partially shaped bed
+
+`contact_starts.py` replays measured routes in the height-field simulator at 15 Hz and saves frames with
+positive soil reaction, a deformed bed, and work remaining. It selects up to three frames per route at
+different fractions of remaining height error. Each entry holds the fine soil grid, last tool pose and
+soil reaction, joint positions and velocities, servo reference, and achieved final surface. Split the source
+routes before building training and held-out banks.
+
+Supply `env.contact_reset_file=/path/to/contact-starts.npz` and `env.reset_bank_probability=0.75` to the
+15 Hz height-field PPO recipe above. Use the same bank and `env.reset_bank_probability=0.0` for the
+flat-start control. Both sample the same goal catalog. Episode progress starts at zero relative to the
+remaining surface error at the sampled state. During rollouts the actor sees the ordinary overhead maps
+and robot state. The feedforward actor starts by tracking the held position at each reset. Its weights
+are trainable throughout. The PPO logger records endpoint error, success and invalid exits separately
+for flat and contact starts every ten updates.
+
 ### Learn a short forward stroke from achieved surfaces
 
 On the same settled 6 mm, two-particles-per-voxel-edge snapshot, the warm-start experiment generates 256 physical strokes in the height-field model. Strokes start within 5 mm of the tool, turn up to 21.6° from forward, and travel 3.2–7.3 cm at depths of 6–16 mm. The demonstrator uses resolved-rate IK. The student receives the resulting surface as its goal. It learns seven joint references from the goal and episode phase, with joint tracking feedback in the native SAC actor. This tests a flat-bed motion primitive. The separate fork/corner evaluation tests transfer beyond the demonstrated family.

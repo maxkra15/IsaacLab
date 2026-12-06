@@ -6,6 +6,7 @@
 from contextlib import nullcontext
 
 import torch
+from rsl_rl.algorithms import PPO
 from rsl_rl.runners import OnPolicyRunner
 
 from isaaclab.utils import configclass, replace
@@ -47,6 +48,45 @@ class FrankaSandShapePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     )
 
 
+class SoilJointPPO(PPO):
+    """Report completed episodes across all ranks, counting flat and contact starts separately."""
+
+    @staticmethod
+    def construct_algorithm(obs, env, cfg, device):
+        algorithm = PPO.construct_algorithm(obs, env, cfg, device)
+        task = env.unwrapped.shape_task
+        algorithm._totals = [task.episode_totals]
+        if task.contact_episode_totals is not None:
+            algorithm._totals.append(task.contact_episode_totals)
+        algorithm._previous = torch.zeros_like(torch.stack(algorithm._totals))
+        algorithm._windows = 0
+        return algorithm
+
+    def update(self):
+        losses, stats = super().update()
+        self._windows += 1
+        if self._windows % 10:
+            return losses, stats
+        totals = torch.stack(self._totals)
+        counts = totals - self._previous
+        self._previous.copy_(totals)
+        if self.is_multi_gpu:
+            torch.distributed.all_reduce(counts)
+        panels = {"Soil": counts[0]}
+        if len(counts) == 2:
+            panels.update({"SoilFlat": counts[0] - counts[1], "SoilContact": counts[1]})
+        for label, values in panels.items():
+            n, success, invalid, initial, final, progress = values.tolist()
+            stats[f"{label}/completed_episodes"] = n
+            if n:
+                stats[f"{label}/success_rate"] = success / n
+                stats[f"{label}/invalid_rate"] = invalid / n
+                stats[f"{label}/initial_mae_mm"] = initial / n
+                stats[f"{label}/final_mae_mm"] = final / n
+                stats[f"{label}/relative_improvement"] = progress / n
+        return losses, stats
+
+
 class SoilJointRunner(OnPolicyRunner):
     """Initialize absolute joint means at the reset pose and check MPM faults at rollout boundaries."""
 
@@ -56,11 +96,28 @@ class SoilJointRunner(OnPolicyRunner):
         super().__init__(env, *args, **kwargs)
         if self.cfg["algorithm"]["gamma"] != env.unwrapped.cfg.shaping_discount:
             raise ValueError("Use the same discount for the soil progress reward and the PPO return.")
-        # A zero-radian mean is far from the workspace pose, particularly at the elbow.
-        head = self.alg.get_policy().mlp[-1]
+        arm = env.unwrapped
+        actor = self.alg.get_policy()
+        head = actor.mlp[-1]
         with torch.no_grad():
             head.weight.zero_()
-            head.bias.copy_(env.unwrapped._joint_target[0])
+            head.bias.copy_(arm._joint_target[0])
+            if getattr(arm.cfg, "contact_reset_file", None) and not actor.is_recurrent:
+                # Each tray has its own servo reference at reset. Initialize seven ordinary ELU
+                # channels as identity maps on the Panda joint range. All weights remain trainable.
+                if self.cfg["actor"]["activation"] != "elu" or self.cfg["actor"]["obs_normalization"]:
+                    raise ValueError("Contact-start initialization requires unnormalized joint inputs and ELU.")
+                eye = torch.eye(7, device=head.weight.device)
+                layers = [layer for layer in actor.mlp if isinstance(layer, torch.nn.Linear)]
+                for layer in layers[:-1]:
+                    layer.weight[:7].zero_()
+                    layer.weight[:7, :7].copy_(eye)
+                    layer.bias[:7].zero_()
+                # The tracking observation stores (held reference - measured angle) / step size.
+                layers[0].weight[:7, 14:21].copy_(eye * arm.cfg.joint_position_step)
+                layers[0].bias[:7].fill_(4.0)
+                head.weight[:, :7].copy_(eye)
+                head.bias.fill_(-4.0)
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False):
         validate = getattr(self.env.unwrapped, "validate_rollouts", None)
@@ -82,7 +139,9 @@ class FrankaSoilJointPPORunnerCfg(FrankaSandShapePPORunnerCfg):
         distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.10),
     )
     critic = RslRlMLPModelCfg(hidden_dims=[128, 64], activation="elu", obs_normalization=False)
-    algorithm = replace(FrankaSandShapePPORunnerCfg().algorithm, gamma=0.99)
+    algorithm = replace(
+        FrankaSandShapePPORunnerCfg().algorithm, class_name=f"{__package__}.rsl_rl_ppo_cfg:SoilJointPPO", gamma=0.99
+    )
 
 
 @configclass

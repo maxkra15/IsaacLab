@@ -23,6 +23,16 @@ fetch_training_asset "${CHECKPOINT_URL:-}" "${CHECKPOINT_SHA256:-}" warm-start.p
 fetch_training_asset "${TRAINING_GOALS_URL:-}" "${TRAINING_GOALS_SHA256:-}" training-goals.npz
 checkpoint_args=()
 config_args=()
+agent_args=()
+if [[ -n ${CONTACT_BANK_INPUT:-} ]]; then
+    [[ $TASK_ID == IsaacContrib-Franka-SandShape-HeightField && $CONTACT_BANK_SHA256 =~ ^[0-9a-f]{64}$ ]]
+    bank=$CONTACT_BANK_INPUT/contact-starts.npz
+    printf '%s  %s\n' "$CONTACT_BANK_SHA256" "$bank" | sha256sum -c
+    printf '%s  contact-starts.npz\n' "$CONTACT_BANK_SHA256" > "$TRAIN_OUTPUT/contact-bank.sha256"
+    agent_args=(--agent rsl_rl_joint_ppo_cfg_entry_point)
+    config_args+=("env.contact_reset_file=$bank" "env.reset_bank_probability=$CONTACT_RESET_PROBABILITY"
+                  env.absolute_joint_positions=true env.decimation=8 'env.overhead_camera_position=[0.51,0.0,0.85]')
+fi
 case ${MPM_PROFILE:-default} in
     default) ;;
     compact|headroom)
@@ -94,5 +104,5 @@ else
 fi
 "$uv" run --no-sync python -u -m isaaclab "${launch[@]}" --rl_library rsl_rl --task "$TASK_ID" \
     --num_envs "$NUM_ENVS" --max_iterations "$ITERATIONS" --seed "$TRAIN_SEED" --viz none \
-    "${checkpoint_args[@]}" --logger wandb --log_project_name franka_sandshape --run_timestamp "$WANDB_RUN_ID" \
+    "${agent_args[@]}" "${checkpoint_args[@]}" --logger wandb --log_project_name franka_sandshape --run_timestamp "$WANDB_RUN_ID" \
     "env.flat_state_file=$work/flat.npz" agent.save_interval="$SAVE_INTERVAL" "${config_args[@]}"

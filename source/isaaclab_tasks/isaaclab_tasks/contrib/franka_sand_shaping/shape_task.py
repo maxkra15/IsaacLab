@@ -77,6 +77,13 @@ class SoilShapeTask:
         # Cumulative counts and endpoint sums. Logging reads these at rollout
         # boundaries without imposing a host synchronization on each control.
         self.episode_totals = torch.zeros(6, dtype=torch.float64, device=cells.device)
+        self.contact_start = None
+        self.contact_episode_totals = None
+
+    def enable_contact_statistics(self):
+        """Count physical endpoints separately for lanes restored in contact with the sand."""
+        self.contact_start = torch.zeros_like(self.invalid)
+        self.contact_episode_totals = torch.zeros_like(self.episode_totals)
 
     @staticmethod
     def observation_size(shape: tuple[int, int], *, overhead: bool = False) -> int:
@@ -99,9 +106,13 @@ class SoilShapeTask:
             families = torch.where(source >= 0, 5, families)
             if self._first_pass is not None:
                 self._set_pass_regions(ids, delta, self._first_pass[source.clamp_min(0)], source >= 0)
-        self.target[ids] = surface[ids] + delta
         self.family[ids] = families
-        self.initial_error_mm[ids] = 1000.0 * delta.abs().mean((-1, -2))
+        self.reset_target(ids, surface[ids], surface[ids] + delta)
+
+    def reset_target(self, ids, initial, target):
+        """Start a new episode's return at zero relative to the remaining physical deformation."""
+        self.target[ids] = target
+        self.initial_error_mm[ids] = 1000.0 * (target - initial).abs().mean((-1, -2))
         self.error_mm[ids] = self.initial_error_mm[ids]
         self.progress[ids] = 0.0
         self._potential[ids] = 0.0
@@ -190,4 +201,6 @@ class SoilShapeTask:
             (done, success, self.invalid, self.initial_error_mm * done, self.error_mm * done, self.progress * done)
         )
         self.episode_totals.add_(endpoint.sum(1, dtype=torch.float64))
+        if self.contact_start is not None:
+            self.contact_episode_totals.add_((endpoint * self.contact_start).sum(1, dtype=torch.float64))
         return reward, success

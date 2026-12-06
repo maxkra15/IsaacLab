@@ -26,8 +26,16 @@ workflow:
       command: [bash, /tmp/soil-train.sh]
       inputs:
       - task: "{{runtime}}:prepare"
+      {% if contact_bank_workflow %}
+      - task: "{{contact_bank_workflow}}:stage"
+      {% endif %}
       environment:
         RUNTIME_INPUT: "{{input:0}}"
+        {% if contact_bank_workflow %}
+        CONTACT_BANK_INPUT: "{{input:1}}"
+        CONTACT_BANK_SHA256: "{{contact_bank_sha256}}"
+        CONTACT_RESET_PROBABILITY: "{{contact_reset_probability}}"
+        {% endif %}
         TRAIN_OUTPUT: "{{output}}"
         HOST_ADDR: "{{host:rank-0}}"
         NODE_RANK: "{{rank}}"
@@ -71,6 +79,9 @@ default-values:
   init_alpha: ""
   revision: required
   runtime: required
+  contact_bank_workflow: ""
+  contact_bank_sha256: ""
+  contact_reset_probability: 0.75
   task: IsaacContrib-Franka-SandShape-MPM
   mpm_profile: default
   platform: ovx-l40
