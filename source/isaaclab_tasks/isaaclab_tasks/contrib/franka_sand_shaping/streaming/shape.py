@@ -28,6 +28,8 @@ class FrankaStreamShapeEnvCfg(FrankaSandStrokeEnvCfg):
     goal_split: str = "train"
     training_goals_file: str | None = None
     """Optional measured training displacements mixed equally with procedural goals."""
+    require_pass_progress: bool = False
+    """Enable two-pass completion for manually assigned physical evaluation targets."""
     shaping_discount: float = 0.99
     integrate_joint_targets = True
     capture_shape_step: bool = True
@@ -56,6 +58,7 @@ class StreamedSoilShapeEnv(StreamedFranka):
             split=self.cfg.goal_split,
             discount=self.cfg.shaping_discount,
             training_goals_file=self.cfg.training_goals_file,
+            require_pass_progress=self.cfg.require_pass_progress,
         )
         self._map_graphs = {}
         self._map_tip = self.tool_pose_e.clone()

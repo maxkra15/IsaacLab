@@ -25,6 +25,7 @@ class SoilShapeTask:
         split: str,
         discount: float,
         training_goals_file: str | None = None,
+        require_pass_progress: bool = False,
     ):
         if split not in ("train", "heldout"):
             raise ValueError("goal_split must be 'train' or 'heldout'.")
@@ -39,9 +40,15 @@ class SoilShapeTask:
         design = torch.quasirandom.SobolEngine(10, scramble=True, seed=design_seed)
         self._draws = design.draw_base2(14).to(cells)
         self._achieved = None
+        self._first_pass = None
         if training_goals_file and not self.heldout:
             with np.load(training_goals_file, allow_pickle=False) as data:
                 changes = data["displacements_m"]
+                if "first_pass_displacements_m" in data:
+                    first = data["first_pass_displacements_m"]
+                    if first.shape != changes.shape or not np.isfinite(first).all():
+                        raise ValueError("Expected one finite first-pass displacement per final training displacement.")
+                    self._first_pass = torch.as_tensor(first, dtype=cells.dtype, device=cells.device)
             if changes.ndim != 3 or changes.shape[1:] != cells.shape[:2] or not len(changes):
                 raise ValueError("Expected training displacements [case, row, column] on the policy grid.")
             if not np.isfinite(changes).all() or np.any(np.abs(changes).mean(axis=(1, 2)) < 1e-6):
@@ -56,6 +63,12 @@ class SoilShapeTask:
         self.case_ids = torch.zeros_like(self._ids)
         self.family = torch.zeros_like(self._ids)
         self.target = cells.new_zeros((num_envs, *cells.shape[:2]))
+        # Allocate before graph capture. One-pass workloads skip both the buffers and the per-step region reduction.
+        if require_pass_progress or self._first_pass is not None:
+            self._pass_weights = cells.new_zeros((num_envs, 2, *cells.shape[:2]))
+            self._pass_resolved = torch.ones(num_envs, dtype=torch.bool, device=cells.device)
+        else:
+            self._pass_weights = None
         self.initial_error_mm = cells.new_zeros(num_envs)
         self.error_mm = torch.zeros_like(self.initial_error_mm)
         self.progress = torch.zeros_like(self.initial_error_mm)
@@ -77,10 +90,15 @@ class SoilShapeTask:
         self.case_ids[ids] = case_ids
         self._epoch[ids] += 1
         delta, families = sample_shape_target(self.cells, self._draws[case_ids], tool_xy[ids], heldout=self.heldout)
+        if self._pass_weights is not None and self._first_pass is None:
+            self._pass_weights[ids] = 0.0
+            self._pass_resolved[ids] = True
         if self._achieved is not None:
             source = self._goal_source[case_ids]
             delta = torch.where((source >= 0)[:, None, None], self._achieved[source.clamp_min(0)], delta)
             families = torch.where(source >= 0, 5, families)
+            if self._first_pass is not None:
+                self._set_pass_regions(ids, delta, self._first_pass[source.clamp_min(0)], source >= 0)
         self.target[ids] = surface[ids] + delta
         self.family[ids] = families
         self.initial_error_mm[ids] = 1000.0 * delta.abs().mean((-1, -2))
@@ -88,6 +106,31 @@ class SoilShapeTask:
         self.progress[ids] = 0.0
         self._potential[ids] = 0.0
         self.invalid[ids] = False
+
+    def set_pass_reference(self, initial_surface, first_pass_surface, target):
+        """Install evaluation regions from a measured intermediate surface after assigning the target.
+
+        Pass references are used solely by the completion test. Enable
+        ``require_pass_progress`` before constructing the evaluation environment.
+        """
+        if self._pass_weights is None:
+            raise ValueError("Enable require_pass_progress before constructing the environment.")
+        if any(surface.shape != self.target.shape for surface in (initial_surface, first_pass_surface, target)):
+            raise ValueError("Expected matching initial, first-pass and target maps for every tray.")
+        self._set_pass_regions(self._ids, target - initial_surface, first_pass_surface - initial_surface, None)
+
+    def _set_pass_regions(self, ids, delta, first_delta, measured):
+        significant = delta.abs() >= 0.001
+        first_dominates = first_delta.abs() >= (delta - first_delta).abs()
+        regions = torch.stack((significant & first_dominates, significant & ~first_dominates), dim=1)
+        resolved = (regions.sum((-2, -1)) >= 2).all(dim=1)
+        mass = (regions * delta.abs()[:, None]).sum((-2, -1), keepdim=True)
+        weights = regions / mass.clamp_min(1e-8)
+        if measured is not None:
+            weights = weights * measured[:, None, None, None]
+            resolved = resolved | ~measured
+        self._pass_weights[ids] = weights
+        self._pass_resolved[ids] = resolved
 
     def observations(self, surface, joint_pos, joint_vel, joint_feedback, tip, remaining_fraction):
         """Return measured bed height, the signed remaining height error, and observable robot state."""
@@ -124,7 +167,8 @@ class SoilShapeTask:
         Invalid exits and timeouts with the tool still in the sand forfeit the
         terminal utility and receive the minimum score. A valid timeout earns its achieved partial score.
         """
-        error = 1000.0 * (surface - self.target).abs().mean((-1, -2))
+        absolute_error = (surface - self.target).abs()
+        error = 1000.0 * absolute_error.mean((-1, -2))
         finite = torch.isfinite(error)
         self.error_mm.copy_(torch.where(finite, error, self.initial_error_mm))
         self.progress.copy_(1.0 - self.error_mm / self.initial_error_mm.clamp_min(1e-6))
@@ -132,6 +176,9 @@ class SoilShapeTask:
         valid = ~self.invalid
         persistent = valid & clear & settled
         success = persistent & (self.progress >= 0.55)
+        if self._pass_weights is not None:
+            remaining = (absolute_error[:, None] * self._pass_weights).sum((-2, -1))
+            success &= self._pass_resolved & (remaining <= 0.45).all(dim=1)
         # Map negative progress monotonically into (-1, 0). Severe damage must
         # still earn credit for a genuine recovery rather than saturating.
         potential = self.progress / (1.0 + (-self.progress).clamp_min(0.0))

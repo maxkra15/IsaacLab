@@ -157,3 +157,39 @@ def test_measured_training_targets_leave_heldout_geometry_untouched(tmp_path):
             assert (~measured).any()
         else:
             assert not measured.any()
+
+
+def test_composite_completion_requires_both_regions_and_clears_on_partial_reset(tmp_path):
+    """Lifting after the larger pass must not complete a physically composed goal."""
+    cells = heightmap_cell_centers((0.23, 0.79), (-0.35, 0.35), (28, 32), device="cpu")
+    first = torch.zeros(1, 28, 32)
+    first[:, 8, 8:10] = -0.012
+    first[:, 9, 8:10] = 0.012
+    target = first.clone()
+    target[:, 15, 18:20] = -0.006
+    target[:, 16, 18:20] = 0.006
+    bank = tmp_path / "composed.npz"
+    np.savez(bank, displacements_m=target.numpy(), first_pass_displacements_m=first.numpy())
+    task = SoilShapeTask(cells, 32, seed=42, split="train", discount=0.99, training_goals_file=str(bank))
+    ids = torch.arange(32)
+    bed = torch.zeros_like(task.target)
+    tips = torch.tensor((0.49, 0.0)).expand(32, 2)
+    task.reset(ids, bed, tips, case_ids=ids)
+    measured = ids[task.family == 5]
+    procedural = ids[task.family != 5]
+    assert len(measured) >= 2 and len(procedural) >= 1
+    after_first = task.target.clone()
+    after_first[measured] = first
+    clear = torch.ones(32, dtype=torch.bool)
+    false = ~clear
+    _, success = task.advance(after_first, clear, clear, false, false)
+    assert (task.progress[measured] > 0.55).all()
+    assert not success[measured].any() and success[procedural].all()
+    # Replace a single tray's target with a procedural case; neighbors keep the two-region rule.
+    changed = measured[:1]
+    task.reset(changed, bed, tips, case_ids=procedural[:1])
+    after_first[changed] = task.target[changed]
+    _, success = task.advance(after_first, clear, clear, false, false)
+    assert success[changed].item() and not success[measured[1:]].any()
+    _, success = task.advance(task.target, clear, clear, false, false)
+    assert success.all()
