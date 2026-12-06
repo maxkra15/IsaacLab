@@ -40,5 +40,7 @@ for model, env_entry, cfg_entry in (
         kwargs={
             "env_cfg_entry_point": f"{__name__}{cfg_entry}",
             "rsl_rl_cfg_entry_point": f"{__name__}.shape_agent:FrankaSoilShapeSACCfg",
+            "rsl_rl_joint_ppo_cfg_entry_point": f"{__name__}.rsl_rl_ppo_cfg:FrankaSoilJointPPORunnerCfg",
+            "rsl_rl_joint_gru_cfg_entry_point": f"{__name__}.rsl_rl_ppo_cfg:FrankaSoilJointGRURunnerCfg",
         },
     )

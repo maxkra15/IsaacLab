@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Sand-shaping success and resets through the training environment."""
+"""Sand-shaping controls, success and resets through the training environment."""
 
 from isaaclab.test.utils import DeviceScope, launch_test_simulation, test_devices
 
@@ -20,6 +20,7 @@ from newton.solvers import SolverImplicitMPM
 from isaaclab.utils import clone
 from isaaclab.utils.math import quat_apply
 
+from isaaclab_tasks.contrib.franka_sand_shaping.height_field_env import FrankaHeightFieldEnv, FrankaHeightFieldEnvCfg
 from isaaclab_tasks.contrib.franka_sand_shaping.sand_shaping_env import FrankaSandShapeEnv
 from isaaclab_tasks.contrib.franka_sand_shaping.sand_shaping_env_cfg import MPM_ENTRY
 
@@ -92,5 +93,34 @@ def test_paged_training_resets_all_worlds_and_individual_worlds(device):
         obs, reward, _, _, _ = env.step(action)
         assert env.episode_length_buf.tolist() == [1, other_age + 2]
         assert torch.isfinite(obs["policy"]).all() and torch.isfinite(reward).all()
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))
+def test_absolute_joint_angle_reaches_and_holds_the_requested_reference(device):
+    cfg = FrankaHeightFieldEnvCfg()
+    cfg.sim.device = device
+    cfg.scene.num_envs = 1
+    cfg.absolute_joint_positions = True
+    cfg.integrate_joint_targets = False
+    cfg.joint_position_step = 0.025
+    cfg.tool_speed_limit = 0.0
+    cfg.overhead_camera_position = (0.51, 0.0, 0.85)
+    env = FrankaHeightFieldEnv(cfg)
+    try:
+        obs, _ = env.reset(seed=831)
+        start = obs["policy"][:, :7].clone()
+        assert start[0, 5] > 1.0  # This radian target must survive the normalized action boundary.
+        target = start.clone()
+        target[:, 5] += 0.05
+        for offset in (0.025, 0.05, 0.05):
+            obs, _, terminated, truncated, _ = env.step(target)
+            assert not (terminated | truncated).any()
+            q, tracking = obs["policy"][:, :7], obs["policy"][:, 14:21]
+            command = q + tracking * cfg.joint_position_step
+            expected = start.clone()
+            expected[:, 5] += offset
+            torch.testing.assert_close(command, expected, atol=2e-5, rtol=0)
     finally:
         env.close()

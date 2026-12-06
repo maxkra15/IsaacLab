@@ -35,6 +35,7 @@ from .goals import (
     sample_achieved_patterns,
     sample_surface_displacements,
 )
+from .overhead_observation import pack_surface_observation, visible_surface
 from .sand_shaping_env_cfg import (
     ARM_JOINT_NAMES,
     FLANGE_LINK,
@@ -60,12 +61,18 @@ class FrankaShaperArm:
     """Common Panda action, flange and TCP convention for each sand model."""
 
     def _init_arm(self) -> None:
-        if self.cfg.integrate_joint_targets and self.cfg.joint_position_step <= 0.0:
-            raise ValueError("Integrated joint targets require a positive joint_position_step.")
+        if (
+            self.cfg.integrate_joint_targets or self.cfg.absolute_joint_positions
+        ) and self.cfg.joint_position_step <= 0.0:
+            raise ValueError("Rate-limited joint targets require a positive joint_position_step.")
         self.robot = self.scene["robot"]
         joint_ids, _ = self.robot.find_joints(ARM_JOINT_NAMES, preserve_order=True)
         self._joint_ids = torch.tensor(joint_ids, dtype=torch.int32, device=self.device)
         self._flange_id = self.robot.find_bodies(FLANGE_LINK)[0][0]
+        if getattr(self.cfg, "overhead_camera_position", None) is not None:
+            link_names = [f"panda_link{i}" for i in range(8)]
+            link_ids, _ = self.robot.find_bodies(link_names, preserve_order=True)
+            self._camera_link_ids = torch.tensor(link_ids, device=self.device)
         self._joint_limits = self.robot.data.soft_joint_pos_limits.torch[:, self._joint_ids]
         self._home_joints = self.robot.data.default_joint_pos.torch[:, self._joint_ids].clone()
         self._joint_target = self._home_joints.clone()
@@ -87,12 +94,16 @@ class FrankaShaperArm:
         return torch.cat((position, rotation), dim=-1)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
-        actions = actions.clamp(-1.0, 1.0)
+        if not self.cfg.absolute_joint_positions:
+            actions = actions.clamp(-1.0, 1.0)
         self._actions.copy_(actions)
         joints = self.robot.data.joint_pos.torch[:, self._joint_ids]
         lower, upper = self._joint_limits.unbind(dim=-1)
-        reference = self._joint_target if self.cfg.integrate_joint_targets else joints
-        if self.cfg.joint_position_step > 0.0:
+        track_reference = self.cfg.integrate_joint_targets or self.cfg.absolute_joint_positions
+        reference = self._joint_target if track_reference else joints
+        if self.cfg.absolute_joint_positions:
+            target = actions
+        elif self.cfg.joint_position_step > 0.0:
             delta = actions * self.cfg.joint_position_step
             if self.cfg.integrate_joint_targets:
                 # Limit further windup against contact. A zero command always holds,
@@ -103,7 +114,8 @@ class FrankaShaperArm:
         else:
             scale = torch.where(actions >= 0.0, upper - self._home_joints, self._home_joints - lower)
             target = self._home_joints + actions * scale
-        target = (reference + (target - reference).clamp(-0.08, 0.08)).clamp(lower, upper)
+        max_step = min(self.cfg.joint_position_step, 0.08) if self.cfg.absolute_joint_positions else 0.08
+        target = (reference + (target - reference).clamp(-max_step, max_step)).clamp(lower, upper)
         if self.cfg.tool_speed_limit:
             # Scale the joint step using the linearized motion bound for any point on the tool.
             jacobian = self.robot.data.body_link_jacobian_w.torch[:, self._flange_id - 1, :, self._joint_ids]
@@ -114,21 +126,50 @@ class FrankaShaperArm:
             target = (reference + scale[:, None] * delta).clamp(lower, upper)
         self._joint_target.copy_(target)
 
+    def observe_surface(self, tip: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return tray-frame soil heights and visibility from the configured overhead camera."""
+        if self.cfg.overhead_camera_position is None:
+            raise ValueError("Set overhead_camera_position to request a partially observed surface.")
+        links = self.robot.data.body_link_pose_w.torch[:, self._camera_link_ids, :3] - self.scene.env_origins[:, None]
+        return visible_surface(
+            self.surface,
+            self._cells,
+            links,
+            self.tool_pose_e if tip is None else tip,
+            self.cfg.overhead_camera_position,
+            self.cfg.overhead_camera_fov,
+        )
+
     def _shape_map_observations(self):
         joints = self.robot.data.joint_pos.torch[:, self._joint_ids]
         # Make the held joint references observable in units of one command step.
         feedback = (
             (self._joint_target - joints) / self.cfg.joint_position_step
-            if self.cfg.integrate_joint_targets
+            if self.cfg.integrate_joint_targets or self.cfg.absolute_joint_positions
             else self._actions
         )
+        velocity = self.robot.data.joint_vel.torch[:, self._joint_ids]
+        tip = self.tool_pose_e
+        if self.cfg.overhead_camera_position is not None:
+            height, valid = self.observe_surface(tip)
+            policy = pack_surface_observation(
+                joints,
+                velocity,
+                feedback,
+                tip,
+                height,
+                self.shape_task.target,
+                valid,
+                datum=self.cfg.scene.trays.spawn.sand_top_z,
+            )
+            return {"policy": policy}
         return {
             "policy": self.shape_task.observations(
                 self.surface,
                 joints,
-                self.robot.data.joint_vel.torch[:, self._joint_ids],
+                velocity,
                 feedback,
-                self.tool_pose_e,
+                tip,
                 1.0 - self.episode_length_buf / self.max_episode_length,
             )
         }

@@ -79,8 +79,8 @@ class SoilShapeTask:
         self.episode_totals = torch.zeros(6, dtype=torch.float64, device=cells.device)
 
     @staticmethod
-    def observation_size(shape: tuple[int, int]) -> int:
-        return 2 * math.prod(shape) + 29
+    def observation_size(shape: tuple[int, int], *, overhead: bool = False) -> int:
+        return 3 * math.prod(shape) + 28 if overhead else 2 * math.prod(shape) + 29
 
     def reset(self, ids, surface, tool_xy, *, case_ids=None):
         """Assign target changes from the restored physical bed, with no cross-episode reward."""

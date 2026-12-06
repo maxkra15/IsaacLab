@@ -50,6 +50,10 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     """Optional measured training displacements mixed equally with procedural goals."""
     require_pass_progress: bool = False
     """Enable two-pass completion for manually assigned physical evaluation targets."""
+    overhead_camera_position: tuple[float, float, float] | None = None
+    """Optional tray-frame XYZ of a down-looking depth camera for the policy observation."""
+    overhead_camera_fov: tuple[float, float] = (80.0, 65.0)
+    """Full field of view in degrees along tray X and Y."""
     shaping_discount: float = 0.99
     integrate_joint_targets = True
     capture_shape_step: bool = True
@@ -98,7 +102,9 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
     """The native rigid step samples actual flange motion and applies the soil reaction."""
 
     def _init_sim(self, render_mode=None, **kwargs):
-        self.cfg.observation_space = SoilShapeTask.observation_size(self.cfg.heightmap_shape)
+        self.cfg.observation_space = SoilShapeTask.observation_size(
+            self.cfg.heightmap_shape, overhead=self.cfg.overhead_camera_position is not None
+        )
         super()._init_sim(render_mode, **kwargs)
         self._init_arm()
         workcell = self.cfg.scene.trays.spawn

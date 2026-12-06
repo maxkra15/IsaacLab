@@ -282,7 +282,9 @@ class FrankaSandShapeWorkspaceEnvCfg(DirectRLEnvCfg):
     observation_space = 2 * heightmap_shape[0] * heightmap_shape[1] + 35
     state_space = 0
     joint_position_step: float = 0.08
-    """Joint offset in radians at unit action. Zero selects absolute targets across the joint limits."""
+    """Maximum reference step for radian actions. For normalized actions, zero selects joint-limit interpolation."""
+    absolute_joint_positions: bool = False
+    """Interpret actions as seven absolute joint angles in radians, with slew and soft-limit clamping."""
     integrate_joint_targets: bool = False
     """Accumulate joint increments from the previous position command; a zero action holds that command."""
     goal_depth: float = 0.012

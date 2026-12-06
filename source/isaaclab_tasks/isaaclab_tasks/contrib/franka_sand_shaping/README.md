@@ -67,6 +67,43 @@ uv run --no-sync python scripts/benchmarks/evaluate_franka_soil_shape.py \
 
 The native rigid and soil updates and the SAC actor, replay insertion and learning updates support CUDA graph replay. The streaming solver checks capacity before consuming a rollout and before resetting individual trays. Timing should include collection, partial resets and optimization, with graph construction reported separately.
 
+### Closed-loop joint control from an overhead surface observation
+
+At 15 Hz the actor consumes a fresh tray-aligned measurement and emits one absolute target in radians for
+each of the seven arm joints. The controller applies joint limits and limits reference motion per control.
+The observation contains joint positions, velocities, joint tracking error, tool pose and three 28 × 32 maps:
+visible bed height, the complete desired surface and a visibility mask. Heights use the same tray datum.
+For a request given as a height change, measure the initial bed once and add the requested change to obtain
+the fixed target. The actor chooses every motion from the observed state and this target. The simulator uses
+the complete physical bed to score discounted progress toward the final surface, including disturbance outside
+the requested shape. Completion also requires tool clearance and settled sand.
+
+The two runners use a feedforward actor or a single 64-unit GRU. Both share the same environment,
+critic, reward and action units. The GRU carries state between control frames and clears it on each tray reset.
+The overhead observation approximates the view of a downward-facing pinhole camera using the arm and tool
+geometry. Cells hidden by the arm or outside the field of view have a zero reading and a false validity bit.
+
+```bash
+task=IsaacContrib-Franka-SandShape-HeightField
+agent=rsl_rl_joint_ppo_cfg_entry_point  # rsl_rl_joint_gru_cfg_entry_point for recurrent PPO
+uv run --no-sync isaaclab train --rl_library rsl_rl --task "$task" --agent "$agent" \
+  --num_envs 128 --device cuda:0 --viz none env.flat_state_file="$bed" \
+  env.absolute_joint_positions=true env.decimation=8 'env.overhead_camera_position=[0.51,0.0,0.85]'
+```
+
+To use streaming MPM, select `IsaacContrib-Franka-SandShape-MPM`, the same snapshot, camera and control
+period, and a particle pool sized for the tested motions. For a measured-goal curriculum, pass
+`env.training_goals_file=/path/to/goals.npz` containing signed changes in metres under `displacements_m`.
+The sampler assigns half the training cases to this bank and half to procedural targets.
+Keep evaluation cases and camera calibration data separate from the training bank.
+
+For deployment, calibrate a fixed stereo camera to the tray and park the arm for the initial scan.
+Pass rectified optical-axis depth in metres, camera intrinsics, the camera-to-tray transform and a synchronized
+valid-soil mask to `overhead_observation.register_soil_depth`. The mask excludes robot and low-confidence pixels.
+Use `pack_surface_observation` to combine the returned height and validity rasters with the goal and arm state. Check height accuracy against known shallow steps across the tray before scoring millimetre-scale
+deformations. A wrist view can use the same grid with time-aligned arm kinematics and a calibrated hand–eye
+transform. Synchronized joint state and the reference actually sent to the servo supply the proprioception.
+
 ### Learn a short forward stroke from achieved surfaces
 
 On the same settled 6 mm, two-particles-per-voxel-edge snapshot, the warm-start experiment generates 256 physical strokes in the height-field model. Strokes start within 5 mm of the tool, turn up to 21.6° from forward, and travel 3.2–7.3 cm at depths of 6–16 mm. The demonstrator uses resolved-rate IK. The student receives the resulting surface as its goal. It learns seven joint references from the goal and episode phase, with joint tracking feedback in the native SAC actor. This tests a flat-bed motion primitive. The separate fork/corner evaluation tests transfer beyond the demonstrated family.

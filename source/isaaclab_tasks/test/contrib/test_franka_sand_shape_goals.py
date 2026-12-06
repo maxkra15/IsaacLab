@@ -17,6 +17,11 @@ from isaaclab_tasks.contrib.franka_sand_shaping.goals import (
     sample_achieved_patterns,
     surface_displacement_from_strokes,
 )
+from isaaclab_tasks.contrib.franka_sand_shaping.overhead_observation import (
+    pack_surface_observation,
+    register_soil_depth,
+    visible_surface,
+)
 from isaaclab_tasks.contrib.franka_sand_shaping.shape_task import SoilShapeTask
 
 pytestmark = pytest.mark.kitless
@@ -193,3 +198,48 @@ def test_composite_completion_requires_both_regions_and_clears_on_partial_reset(
     assert success[changed].item() and not success[measured[1:]].any()
     _, success = task.advance(task.target, clear, clear, false, false)
     assert success.all()
+
+
+def test_overhead_measurement_uses_finite_viewing_ray():
+    """An arm crossing the line of sight hides soil. An arm behind the bed cannot hide it."""
+    surface = torch.full((2, 1, 3), 0.1)
+    cells = torch.tensor([[[0.0, 0.0], [0.3, 0.0], [0.8, 0.0]]])
+    links = torch.zeros((2, 8, 3))
+    links[0, :, 2] = 0.6
+    links[1, :, 2] = -0.5
+    links[:, 0, 1] = -0.15
+    links[:, 1:, 1] = 0.15
+    tip = torch.tensor([[-1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]]).expand(2, -1)
+
+    height, valid = visible_surface(surface, cells, links, tip, camera_position=(0, 0, 1), fov_deg=(64, 64))
+
+    assert valid.tolist() == [[[False, True, False]], [[True, True, False]]]
+    torch.testing.assert_close(height, torch.tensor([[[0.0, 0.1, 0.0]], [[0.1, 0.1, 0.0]]]))
+
+
+def test_camera_goal_remains_visible_when_soil_depth_is_missing():
+    """An external depth sensor may deliver NaN even when its supplied mask claims a return."""
+    q = torch.zeros((1, 7))
+    height = torch.tensor([[[0.08, 0.04, float("nan")]]])
+    target = torch.tensor([[[0.06, 0.08, 0.04]]])
+    valid = torch.tensor([[[True, False, True]]])
+
+    observation = pack_surface_observation(q, q, q, q, height, target, valid, datum=0.06)
+
+    torch.testing.assert_close(observation[0, 28:], torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 0.0]))
+
+
+def test_register_metric_soil_depth_into_tray():
+    """Known optical-axis depths and a downward-facing translated camera determine tray cell and height."""
+    depth = torch.tensor([[0.8, 0.7, 0.9, 0.9], [0.8, float("nan"), 0.8, 0.9]])
+    soil = torch.tensor([[True, False, True, True], [True, True, False, True]])
+    intrinsics = torch.diag(torch.tensor([10.0, 10.0, 1.0]))
+    camera_to_tray = torch.diag(torch.tensor([1.0, -1.0, -1.0, 1.0]))
+    camera_to_tray[:3, 3] = torch.tensor([0.25, 0.125, 1.0])
+
+    height, valid = register_soil_depth(
+        depth, intrinsics, camera_to_tray, soil, bed_x=(0.2, 0.5), bed_y=(-0.025, 0.175), shape=(2, 3)
+    )
+
+    assert valid.tolist() == [[True, False, False], [True, False, True]]
+    torch.testing.assert_close(height, torch.tensor([[0.2, 0.0, 0.0], [0.2, 0.0, 0.1]]))
