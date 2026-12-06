@@ -52,6 +52,10 @@ def main():
     cfg.flat_state_file = str(args.flat_state.resolve())
     agent = load_cfg_from_registry(task, "rsl_rl_cfg_entry_point")
     agent.device = args.device
+    if args.checkpoint is not None:
+        metadata = torch.load(args.checkpoint, map_location="cpu", weights_only=True).get("infos") or {}
+        if "actor_hidden_dims" in metadata:
+            agent.actor.hidden_dims = metadata["actor_hidden_dims"]
     rows = []
     with launch_simulation(cfg, {"headless": True, "visualizer": "none"}), gym.make(task, cfg=cfg) as game:
         wrapped = wrap_rsl_rl_env(game, agent)

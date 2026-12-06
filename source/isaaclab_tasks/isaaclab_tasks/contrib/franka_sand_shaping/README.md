@@ -98,3 +98,32 @@ The curve-trained actor completed 128/128 held-out bends in the height-field mod
 ### Train from achieved native MPM surfaces
 
 The native MPM benchmark uses eight independent four-tray collectors and the same dense settled bed. The learner fits seven joint references from 128 physically recorded native training strokes. Sixteen withheld native surfaces form eight matched pairs with opposite bends. The evaluation replays both the native-trained and height-field-trained actors in streaming MPM against the same target maps. The release includes the raw demonstration shards, measured targets, joint labels and standalone commands for collection, fitting and paired evaluation. [Native MPM training recipe and checkpoints](https://github.com/maxkra15/IsaacLab/releases/tag/franka-soil-native-mpm-curves-v1)
+
+### Learn two-pass goals and transfer to streaming MPM
+
+The rounded tool makes two contacts with one continuous bed. Training labels come from
+joint traces and measured final surfaces. The policy receives the target through
+the usual height-map observation and commands all seven joints. A measured intermediate
+surface is used only to define the two scoring regions. On these targets success
+requires a 55% error reduction across the bed and in each region, with a clear tool
+and settled soil. The additional fields are optional for existing training banks.
+
+From the repository root, set `bed` to the dense settled snapshot and `study` to an output directory.
+
+```bash
+recipes=scripts/benchmarks/soil_shaping
+uv run --no-sync python "$recipes/train_composed.py" --flat-state "$bed" --output "$study/height"
+uv run --no-sync python "$recipes/train_composed.py" --flat-state "$bed" \
+  --dataset "$study/height/training_surfaces.npz" --anneal --updates 96000 --output "$study/selected"
+uv run --no-sync python "$recipes/score_composed.py" --flat-state "$bed" \
+  --targets "$study/height/heldout_surfaces.npz" --checkpoint "$study/selected/model_0.pt" --output "$study/evaluation"
+```
+
+Use the independent validation partition to choose a checkpoint before scoring test goals.
+The first design covers two elbows and a fork. The wider design varies both contact
+locations and excludes nearly parallel strokes. For that experiment, run `collect_wide.py`
+with the initial training partition and fit either the joint-reference model or the
+auxiliary-landmark model in `fit_waypoints.py`. Landmark labels are used during training.
+Their geometry is inferred from the requested shape during playback. For native adaptation,
+`fit_transfer.py` takes the selected height-field actor and disjoint MPM demonstration
+shards. Evaluate the original and adapted checkpoints against the same native goal maps.

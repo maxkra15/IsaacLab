@@ -151,16 +151,17 @@ def collect(game, design):
     return x, torch.stack(labels, dim=1), target, valid, actual_sag
 
 
-def height_basis(env):
+def height_basis(env, *, wide=False):
     """Project the requested absolute height surface into overlapping spatial averages and retain phase."""
     cells = env._cells.flatten(0, 1)
     x, y = torch.meshgrid(
-        torch.linspace(0.40, 0.64, 8, device=env.device),
-        torch.linspace(-0.12, 0.10, 8, device=env.device),
+        torch.linspace(0.40, 0.64, 13 if wide else 8, device=env.device),
+        torch.linspace(-0.17 if wide else -0.12, 0.15 if wide else 0.10, 17 if wide else 8, device=env.device),
         indexing="ij",
     )
     centers = torch.stack((x, y), -1).flatten(0, 1)
-    weights = torch.exp(-torch.cdist(centers, cells).square() / (2 * 0.018**2))
+    sigma = 0.012 if wide else 0.018
+    weights = torch.exp(-torch.cdist(centers, cells).square() / (2 * sigma**2))
     weights /= weights.sum(1, keepdim=True)
     n, pixels = weights.shape
     base = env.shape_task.observation_size(env.cfg.heightmap_shape) - 2 * pixels
@@ -172,15 +173,33 @@ def height_basis(env):
     return matrix
 
 
-def fit_phase_policy(actor, x, y, env, updates, *, home_joint=None):
+def fit_phase_policy(
+    actor, x, y, env, updates, *, home_joint=None, anneal=False, targets=None, wide=False, observe_surface=False
+):
     """Predict absolute joint references from phase and the requested map, then apply observed joint feedback."""
+    basis = height_basis(env, wide=wide)
+    if observe_surface:
+        if targets is not None:
+            raise ValueError("Surface feedback requires full trajectory observations.")
+        # A separate projection retains the current bed when measured height and target residual are combined.
+        measured_surface = basis[1:].clone()
+        pixels = env.surface[0].numel()
+        measured_surface[:, -pixels:] = 0
+        basis = torch.cat((basis, measured_surface))
+    if targets is None:
+        measured = x.flatten(0, 1) @ basis.T
+    else:
+        # The sum of the observed height and signed residual equals the same absolute target at each step.
+        # Project it once per trajectory when only the proprioceptive prefix was collected.
+        pixels = targets[0].numel()
+        flat = targets.flatten(1) / 0.02
+        spatial = flat @ basis[1:, -pixels:].T
+        measured = torch.cat((x[:, :, -1:], spatial[:, None].expand(-1, x.shape[1], -1)), dim=2).flatten(0, 1)
     x, y = x.flatten(0, 1), y.flatten(0, 1)
     c = env.cfg.joint_position_step
     home = (env._initial_arm["joint_position"] if home_joint is None else home_joint).flatten()
     commanded = (x[:, :7] - home) / c + x[:, 14:21]
     absolute_joint = commanded + y
-    basis = height_basis(env)
-    measured = x @ basis.T
     center, spread = measured.mean(0), measured.std(0).clamp_min(0.01)
     features = (measured - center) / spread
     joint_center, joint_scale = absolute_joint.mean(0), absolute_joint.std(0).clamp_min(0.01)
@@ -195,7 +214,8 @@ def fit_phase_policy(actor, x, y, env, updates, *, home_joint=None):
         torch.nn.ELU(),
         torch.nn.Linear(b, 7),
     ).to(env.device)
-    optimizer = torch.optim.Adam(network.parameters(), lr=5e-4, capturable=True)
+    rate = torch.tensor(5e-4, device=env.device) if anneal else 5e-4
+    optimizer = torch.optim.Adam(network.parameters(), lr=rate, capturable=True)
 
     def update():
         idx = torch.randint(len(x), (512,), device=x.device)
@@ -206,7 +226,9 @@ def fit_phase_policy(actor, x, y, env, updates, *, home_joint=None):
         return {"loss": loss.detach()}
 
     captured = CudaGraphCallable(update, env.device)
-    for _ in range(updates):
+    for step in range(updates):
+        if anneal and step in (updates // 2, 3 * updates // 4):
+            rate.mul_(0.25)
         loss = captured()["loss"]
     with torch.no_grad():
         first.weight.zero_()
@@ -237,10 +259,25 @@ def fit_phase_policy(actor, x, y, env, updates, *, home_joint=None):
 
 
 @torch.no_grad()
-def score(game, actor, target, chosen, case_ids, condition, design, output):
+def score(
+    game,
+    actor,
+    target,
+    chosen,
+    case_ids,
+    condition,
+    design,
+    output,
+    *,
+    path_builder=demonstrated_path,
+    snapshot_at=None,
+    pass_reference=None,
+):
     env = game.unwrapped
     game.reset()
     assign(env, target)
+    if pass_reference is not None:
+        env.shape_task.set_pass_reference(env.surface, pass_reference, target)
     before = env.shape_task.initial_error_mm.clone()
     start = env.surface.clone()
     achieved = start.clone()
@@ -249,7 +286,7 @@ def score(game, actor, target, chosen, case_ids, condition, design, output):
     final = torch.zeros_like(before)
     success = torch.zeros_like(done)
     invalid = torch.zeros_like(done)
-    rotation, path, bend = demonstrated_path(env, design) if condition == "teacher" else (None, None, None)
+    rotation, path, bend = path_builder(env, design) if condition == "teacher" else (None, None, None)
     permuted = target.clone()
     if condition == "shuffled":
         permuted[chosen] = target[chosen].roll(1, 0)
@@ -275,6 +312,8 @@ def score(game, actor, target, chosen, case_ids, condition, design, output):
         success |= ended & info["shape_success"]
         invalid |= ended & info["shape_invalid"]
         done |= ended
+        if step == snapshot_at:
+            snapshot = torch.where(done[:, None, None], achieved, env.surface).clone()
     if not done.all():
         raise RuntimeError("The rollout did not return one endpoint per case.")
     torch.testing.assert_close(
@@ -290,6 +329,8 @@ def score(game, actor, target, chosen, case_ids, condition, design, output):
         invalid=invalid,
         controls=controls,
     )
+    if snapshot_at is not None:
+        arrays["first_pass_surface"] = snapshot
     np.savez_compressed(
         output / f"{condition}.npz",
         case_id=case_ids[chosen].cpu().numpy(),
