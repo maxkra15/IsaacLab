@@ -206,3 +206,28 @@ held-out cases, using four trays per invocation.
 The [policy release](https://github.com/maxkra15/IsaacLab/releases/tag/franka-soil-composition-v1)
 provides the library and neural checkpoints. The [experiment report](https://maxkra15.github.io/reports/2026-12-06-franka-composed-soil/)
 includes matched successes, failures, physical endpoint maps, and rollout videos.
+
+### Shape off-center targets on the tabletop
+
+The workspace planner takes a signed 28 × 32 height-change map in metres, measured relative to the initial bed, and
+predicts 216 seven-joint position references at 30 Hz. It encodes both the location and the local shape of the
+requested cut and deposit. The height-field environment applies the references using its usual joint-position
+increments and stops on the registered surface, clearance and settling criteria.
+
+From the repository root, set `bed` to the measured flat snapshot and `data` to the directory containing the
+workspace demonstration shards. Each shard stores batched `flat`, `goal`, `joints` and `valid` arrays, the
+original `case_id`, its Sobol `draw_seed` and `flat_state_sha256`. The fitter selects its checkpoint by validation
+joint-reference error. Train and validation shards must use distinct (seed, case ID) pairs.
+
+```bash
+recipe=scripts/benchmarks/soil_shaping/workspace_policy.py
+fit=logs/franka_workspace_fit
+uv run --no-sync python "$recipe" fit --flat-state "$bed" --train "$data"/train-*.npz "$data"/mapped_train-*.npz \
+  --validation "$data"/validation-*.npz "$data"/mapped_validation-*.npz --output "$fit"
+uv run --no-sync python "$recipe" play --flat-state "$bed" --checkpoint "$fit/workspace-model.pt" \
+  --targets "$data/mapped_test-00000.npz" --goal-key goal --initial-key flat --first-key first --output "$fit/replay"
+```
+
+For a custom request, save signed height changes as a float32 NPZ array named `delta`, shaped `(batch, 28, 32)`,
+and omit the three map-key options. A measured first-pass map enables the two-pass criterion. Playback writes the
+initial, requested and final surfaces, success and control count for each target to `policy.npz`.
