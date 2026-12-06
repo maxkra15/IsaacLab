@@ -97,8 +97,10 @@ assert gym.spec(os.environ["TASK_ID"]) and torch.cuda.device_count() == int(os.e
 print("Resolved RSL RL", importlib.metadata.version("rsl-rl-lib-extras"), "rank", os.environ["NODE_RANK"])
 PY
 if (( NUM_NODES * GPUS_PER_NODE > 1 )); then
+    rendezvous=$HOST_ADDR
+    if (( NUM_NODES == 1 )); then rendezvous=127.0.0.1; fi
     launch=(train_multigpu --num_gpus "$GPUS_PER_NODE" --nnodes "$NUM_NODES"
-            --node_rank "$NODE_RANK" --master_addr "$HOST_ADDR" --master_port 29500)
+            --node_rank "$NODE_RANK" --master_addr "$rendezvous" --master_port 29500)
 else
     launch=(train)
 fi
