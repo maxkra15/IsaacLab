@@ -28,7 +28,8 @@ _CONTROLS = 216
 _JOINTS = 7
 
 
-def _map_features(delta):
+def map_features(delta):
+    """Encode the position, direction, and local shape of a signed height change in metres."""
     if delta.ndim != 3 or tuple(delta.shape[1:]) != _MAP_SHAPE or delta.dtype != torch.float32:
         raise ValueError("Expected float32 surface changes in metres with shape (batch, 28, 32).")
     rows, cols = _MAP_SHAPE
@@ -93,7 +94,7 @@ def load_workspace_planner(checkpoint: Path, device: str | torch.device, flat_sh
 
     @torch.inference_mode()
     def plan(delta):
-        features = (_map_features(delta) - state["xm"]) / state["xs"]
+        features = (map_features(delta) - state["xm"]) / state["xs"]
         coefficients = net(features) * state["ys"]
         joints = coefficients @ state["basis"].T + state["ym"]
         return joints.reshape(len(delta), _CONTROLS, _JOINTS)
@@ -125,7 +126,7 @@ def _partition(paths, bed, seen, device):
     y = torch.as_tensor(np.concatenate(joints), device=device, dtype=torch.float32)
     if not len(x) or not torch.isfinite(x).all() or not torch.isfinite(y).all():
         raise ValueError("The partition needs finite, qualifying demonstrations.")
-    return _map_features(x), y.flatten(1)
+    return map_features(x), y.flatten(1)
 
 
 def _fit(args, bed):
