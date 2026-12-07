@@ -15,6 +15,39 @@ import torch.nn.functional as F
 _MIN_INITIAL_MAE = 0.000015
 _REGION_HEIGHT = 0.0005
 _MAX_ERROR_FRACTION = 0.45
+_MAX_COLLATERAL_FRACTION = 0.15
+
+
+def surface_cut_mask(initial: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Select cells requesting at least 0.5 mm of excavation from the initial surface."""
+    return initial - target >= _REGION_HEIGHT
+
+
+def cut_goal_statistics(
+    initial: torch.Tensor, target: torch.Tensor, surface: torch.Tensor, cut_mask: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return in-cut mean height error and success with a separate collateral excavation limit.
+
+    Cells outside the cut accept deposited sand. Outside removal beyond a 0.5 mm
+    per-cell tolerance is limited to 15% of the requested cut volume. Equal-area
+    cells let the volume ratio be calculated directly from height sums.
+    """
+    if cut_mask is None:
+        cut_mask = surface_cut_mask(initial, target)
+    dims = (-2, -1)
+    requested = ((initial - target) * cut_mask).sum(dims)
+    error = ((target - surface).abs() * cut_mask).sum(dims)
+    collateral = ((initial - surface - _REGION_HEIGHT).clamp_min(0.0) * ~cut_mask).sum(dims)
+    minimum_cut = 0.5 * _MIN_INITIAL_MAE * cut_mask.shape[-2] * cut_mask.shape[-1]
+    passed = (
+        (requested >= minimum_cut)
+        & torch.isfinite(requested)
+        & torch.isfinite(error)
+        & torch.isfinite(collateral)
+        & (error <= _MAX_ERROR_FRACTION * requested)
+        & (collateral <= _MAX_COLLATERAL_FRACTION * requested)
+    )
+    return error / cut_mask.sum(dims).clamp_min(1), passed
 
 
 def surface_receiver_mask(initial: torch.Tensor, target: torch.Tensor) -> torch.Tensor:

@@ -19,7 +19,7 @@ from tensordict import TensorDict
 
 from isaaclab.app import launch_simulation
 
-from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import surface_receiver_mask
+from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import surface_cut_mask, surface_receiver_mask
 from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry, parse_env_cfg
 
 TASK = "IsaacContrib-Franka-SandShape-HeightField"
@@ -222,9 +222,12 @@ def rollout(game, goal, *, actor=None, command_path=None, wrong_goal=None):
     held = env._joint_target.clone() if env.cfg.absolute_joint_positions else torch.zeros_like(env._joint_target)
     env.shape_task.reset_target(ordered, flat, goal)
     offset = None if wrong_goal is None else (wrong_goal - goal).flatten(1) / 0.02
-    wrong_receiver = None
-    if wrong_goal is not None and env.shape_task.receiver_mask is not None:
-        wrong_receiver = surface_receiver_mask(flat, wrong_goal).flatten(1)
+    wrong_mask = None
+    if wrong_goal is not None:
+        if env.shape_task.cut_mask is not None:
+            wrong_mask = surface_cut_mask(flat, wrong_goal).flatten(1)
+        elif env.shape_task.receiver_mask is not None:
+            wrong_mask = surface_receiver_mask(flat, wrong_goal).flatten(1)
     obs = env._get_observations()
     finished = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     success = torch.zeros_like(finished)
@@ -254,12 +257,17 @@ def rollout(game, goal, *, actor=None, command_path=None, wrong_goal=None):
             if actor is not None:
                 if offset is not None:
                     obs = {"policy": obs["policy"].clone()}
-                    if wrong_receiver is None:
+                    if wrong_mask is None:
                         obs["policy"][:, -offset.shape[1] :] += offset
                     else:
                         cells = offset.shape[1]
-                        obs["policy"][:, -2 * cells : -cells] += offset
-                        obs["policy"][:, -cells:] = wrong_receiver
+                        residual = obs["policy"][:, -2 * cells : -cells]
+                        if env.shape_task.cut_mask is not None:
+                            live_surface = obs["policy"][:, -3 * cells : -2 * cells] * 0.05
+                            residual.copy_((wrong_goal.flatten(1) - live_surface) / 0.02 * wrong_mask)
+                        else:
+                            residual.add_(offset)
+                        obs["policy"][:, -cells:] = wrong_mask
                 command = actor(TensorDict(obs, batch_size=[env.num_envs]))
             elif command_path is not None:
                 command = command_path[:, min(tick, command_path.shape[1] - 1)]

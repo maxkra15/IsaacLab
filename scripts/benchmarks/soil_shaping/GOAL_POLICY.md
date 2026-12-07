@@ -41,6 +41,15 @@ retains earlier starts and additional measured in-contact starts with 10–30% o
 Launch the benchmark with torchrun for synchronized SAC across workers. The environment and replay counts
 are per GPU, and the lead rank logs global metrics and saves the shared actor and critics.
 
+Use `--cut-only` with both commands for targets that specify a trench and leave deposition unassigned.
+The policy sees the requested cut mask and height error inside it. The binary reward checks the
+settled cut depth and limits extra excavation outside the mask. Piles outside the cut are allowed.
+The receiver and cut-only options use different goal semantics.
+
+The density benchmark uses `--profile-phases` to measure collection, replay writes, and SAC updates
+separately. Scale the replay slots and updates per bout with the number of trays per GPU to preserve
+experience retention and optimizer samples per new transition.
+
 For a specified height profile, `balanced_surface_target` limits cuts at the tray floor and allocates
 the removed volume proportionally across explicit receiver cells on the equal-area grid. The balance
 sets a material budget. Tool reach, flow, and slope stability still determine whether a profile is attainable.

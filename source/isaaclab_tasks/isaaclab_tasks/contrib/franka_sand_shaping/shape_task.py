@@ -11,7 +11,13 @@ import numpy as np
 import torch
 
 from .goals import sample_shape_target
-from .surface_goals import settled_surface_success, surface_goal_statistics, surface_receiver_mask
+from .surface_goals import (
+    cut_goal_statistics,
+    settled_surface_success,
+    surface_cut_mask,
+    surface_goal_statistics,
+    surface_receiver_mask,
+)
 
 
 class SoilShapeTask:
@@ -29,13 +35,16 @@ class SoilShapeTask:
         require_pass_progress: bool = False,
         binary_reward: bool = False,
         flexible_receivers: bool = False,
+        cut_only: bool = False,
     ):
         if split not in ("train", "heldout"):
             raise ValueError("goal_split must be 'train' or 'heldout'.")
         if not 0.0 < discount <= 1.0:
             raise ValueError("shaping_discount must match the learner discount and lie in (0, 1].")
-        if flexible_receivers and not binary_reward:
-            raise ValueError("Flexible receivers require binary reward.")
+        if cut_only and flexible_receivers:
+            raise ValueError("Select either a cut-only goal or a flexible receiver.")
+        if (flexible_receivers or cut_only) and not binary_reward:
+            raise ValueError("Flexible receivers and cut-only goals require binary reward.")
         self.cells = cells
         self.heldout = split == "heldout"
         self.discount = discount
@@ -71,6 +80,7 @@ class SoilShapeTask:
         self.target = cells.new_zeros((num_envs, *cells.shape[:2]))
         self._initial_surface = torch.zeros_like(self.target) if binary_reward else None
         self.receiver_mask = torch.zeros_like(self.target, dtype=torch.bool) if flexible_receivers else None
+        self.cut_mask = torch.zeros_like(self.target, dtype=torch.bool) if cut_only else None
         # Allocate before graph capture. One-pass workloads skip both the buffers and the per-step region reduction.
         if require_pass_progress or self._first_pass is not None:
             self._pass_weights = cells.new_zeros((num_envs, 2, *cells.shape[:2]))
@@ -94,8 +104,10 @@ class SoilShapeTask:
         self.contact_episode_totals = torch.zeros_like(self.episode_totals)
 
     @staticmethod
-    def observation_size(shape: tuple[int, int], *, overhead: bool = False, flexible_receivers: bool = False) -> int:
-        return 3 * math.prod(shape) + 28 if overhead else (2 + flexible_receivers) * math.prod(shape) + 29
+    def observation_size(
+        shape: tuple[int, int], *, overhead: bool = False, flexible_receivers: bool = False, cut_only: bool = False
+    ) -> int:
+        return 3 * math.prod(shape) + 28 if overhead else (2 + (flexible_receivers or cut_only)) * math.prod(shape) + 29
 
     def reset(self, ids, surface, tool_xy, *, case_ids=None):
         """Assign target changes from the restored physical bed, with no cross-episode reward."""
@@ -122,12 +134,16 @@ class SoilShapeTask:
         self.target[ids] = target
         if self._initial_surface is not None:
             self._initial_surface[ids] = initial
-        if self.receiver_mask is None:
-            error = (target - initial).abs().mean((-1, -2))
-        else:
+        if self.cut_mask is not None:
+            cut = surface_cut_mask(initial, target)
+            self.cut_mask[ids] = cut
+            error, _ = cut_goal_statistics(initial, target, initial, cut)
+        elif self.receiver_mask is not None:
             receiver = surface_receiver_mask(initial, target)
             self.receiver_mask[ids] = receiver
             error, _ = surface_goal_statistics(initial, target, initial, receiver)
+        else:
+            error = (target - initial).abs().mean((-1, -2))
         self.initial_error_mm[ids] = 1000.0 * error
         self.error_mm[ids] = self.initial_error_mm[ids]
         self.progress[ids] = 0.0
@@ -161,6 +177,9 @@ class SoilShapeTask:
 
     def observations(self, surface, joint_pos, joint_vel, joint_feedback, tip, remaining_fraction):
         """Return measured bed height, the signed remaining height error, and observable robot state."""
+        residual = self.target - surface
+        if self.cut_mask is not None:
+            residual = residual * self.cut_mask
         parts = (
             joint_pos,
             0.1 * joint_vel,
@@ -168,10 +187,12 @@ class SoilShapeTask:
             tip,
             remaining_fraction.reshape(-1, 1),
             (surface / 0.05).flatten(1),
-            ((self.target - surface) / 0.02).flatten(1),
+            (residual / 0.02).flatten(1),
         )
         if self.receiver_mask is not None:
             parts += (self.receiver_mask.flatten(1),)
+        if self.cut_mask is not None:
+            parts += (self.cut_mask.flatten(1),)
         return torch.cat(parts, dim=1)
 
     def metrics(self, success, invalid):
@@ -195,12 +216,14 @@ class SoilShapeTask:
         terminal utility and receive the minimum score. A valid timeout earns its achieved partial score.
         """
         absolute_error = (surface - self.target).abs()
-        if self.receiver_mask is None:
-            error = absolute_error.mean((-1, -2))
-        else:
+        if self.cut_mask is not None:
+            error, within_tolerance = cut_goal_statistics(self._initial_surface, self.target, surface, self.cut_mask)
+        elif self.receiver_mask is not None:
             error, within_tolerance = surface_goal_statistics(
                 self._initial_surface, self.target, surface, self.receiver_mask
             )
+        else:
+            error = absolute_error.mean((-1, -2))
         error = 1000.0 * error
         finite = torch.isfinite(error)
         self.error_mm.copy_(torch.where(finite, error, self.initial_error_mm))
@@ -210,7 +233,7 @@ class SoilShapeTask:
         persistent = valid & clear & settled
         if self._initial_surface is None:
             success = persistent & (self.progress >= 0.55)
-        elif self.receiver_mask is not None:
+        elif self.receiver_mask is not None or self.cut_mask is not None:
             success = persistent & within_tolerance
         else:
             success = persistent & settled_surface_success(self._initial_surface, self.target, surface)

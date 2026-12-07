@@ -17,7 +17,12 @@ from train_hindsight import load_policy
 
 from isaaclab.app import launch_simulation
 
-from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import surface_goal_statistics, surface_receiver_mask
+from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import (
+    cut_goal_statistics,
+    surface_cut_mask,
+    surface_goal_statistics,
+    surface_receiver_mask,
+)
 from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
 
 TASK = "IsaacContrib-Franka-SandShape-HeightField"
@@ -64,6 +69,7 @@ def evaluate(args):
     cfg.reset_bank_probability = 1.0
     cfg.binary_shape_reward = True
     cfg.flexible_shape_receivers = args.flexible_receivers
+    cfg.cut_only_shape = args.cut_only
     cfg.observe_episode_time = False
     cfg.absolute_joint_positions = False
     cfg.integrate_joint_targets = True
@@ -99,15 +105,28 @@ def evaluate(args):
     for record in records.values():
         np.testing.assert_allclose(record["flat"], records["hold"]["flat"], atol=1e-6)
     panels = {name: report_result(state, targets, cells, np.ones(len(cases))) for name, state in records.items()}
-    result = {"case_id": cases.tolist(), "flexible_receivers": args.flexible_receivers, "rollouts": panels}
+    result = {
+        "case_id": cases.tolist(),
+        "flexible_receivers": args.flexible_receivers,
+        "cut_only": args.cut_only,
+        "rollouts": panels,
+    }
     error_key = "final_mae_mm"
-    if args.flexible_receivers:
+    error_label = "final MAE"
+    if args.cut_only or args.flexible_receivers:
         error_key = "final_goal_error_mm"
         initial = torch.from_numpy(records["hold"]["flat"])
         target = torch.from_numpy(targets)
-        receiver = surface_receiver_mask(initial, target)
+        if args.cut_only:
+            region = surface_cut_mask(initial, target)
+            score = cut_goal_statistics
+            error_label = "mean cut error"
+        else:
+            region = surface_receiver_mask(initial, target)
+            score = surface_goal_statistics
+            error_label = "goal error"
         for name, state in records.items():
-            error, _ = surface_goal_statistics(initial, target, torch.from_numpy(state["final"]), receiver)
+            error, _ = score(initial, target, torch.from_numpy(state["final"]), region)
             error = 1000 * error
             panels[name]["per_goal"][error_key] = [
                 float(value) if np.isfinite(value) else None for value in error.numpy()
@@ -126,9 +145,11 @@ def evaluate(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     for name, panel in panels.items():
+        error = panel.get("mean_final_goal_error_mm", panel["mean_final_mae_mm"])
+        displayed_error = f"{error:.3f} mm" if error is not None else "unavailable"
         print(
             f"{name}: {panel['successes']}/{len(cases)} successes, "
-            f"{panel['first_contact']} contacts, {panel['mean_final_mae_mm']:.3f} mm final MAE",
+            f"{panel['first_contact']} contacts, {error_label} {displayed_error}",
             flush=True,
         )
     if "policy" in panels:
@@ -143,7 +164,9 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=64)
-    parser.add_argument("--flexible-receivers", action="store_true")
+    objective = parser.add_mutually_exclusive_group()
+    objective.add_argument("--flexible-receivers", action="store_true")
+    objective.add_argument("--cut-only", action="store_true")
     parser.add_argument("--device", default="cuda:0")
     evaluate(parser.parse_args())
 

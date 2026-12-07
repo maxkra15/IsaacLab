@@ -69,6 +69,8 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     """Award one terminal reward for a sufficiently accurate, settled cut and deposit."""
     flexible_shape_receivers: bool = False
     """Score volume in the receiving region instead of exact pile shape there."""
+    cut_only_shape: bool = False
+    """Score the requested cut and limit extra excavation, with unassigned deposition."""
     flat_state_file: str | None = None
     """Use the measured MPM flat surface and arm reset when a matched snapshot is available."""
 
@@ -112,12 +114,15 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
     """The native rigid step samples actual flange motion and applies the soil reaction."""
 
     def _init_sim(self, render_mode=None, **kwargs):
-        if self.cfg.flexible_shape_receivers and self.cfg.overhead_camera_position is not None:
-            raise ValueError("Flexible receivers require full surface observations.")
+        if (
+            self.cfg.flexible_shape_receivers or self.cfg.cut_only_shape
+        ) and self.cfg.overhead_camera_position is not None:
+            raise ValueError("Masked shape goals require full surface observations.")
         self.cfg.observation_space = SoilShapeTask.observation_size(
             self.cfg.heightmap_shape,
             overhead=self.cfg.overhead_camera_position is not None,
             flexible_receivers=self.cfg.flexible_shape_receivers,
+            cut_only=self.cfg.cut_only_shape,
         )
         super()._init_sim(render_mode, **kwargs)
         self._init_arm()
@@ -168,6 +173,7 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             require_pass_progress=self.cfg.require_pass_progress,
             binary_reward=self.cfg.binary_shape_reward,
             flexible_receivers=self.cfg.flexible_shape_receivers,
+            cut_only=self.cfg.cut_only_shape,
         )
         self._contact_bank = None
         self._contact_sampler = None
