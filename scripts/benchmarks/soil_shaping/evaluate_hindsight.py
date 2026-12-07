@@ -17,6 +17,7 @@ from train_hindsight import load_policy
 
 from isaaclab.app import launch_simulation
 
+from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import surface_goal_statistics, surface_receiver_mask
 from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
 
 TASK = "IsaacContrib-Franka-SandShape-HeightField"
@@ -62,6 +63,7 @@ def evaluate(args):
     cfg.contact_reset_file = str(args.reset_bank)
     cfg.reset_bank_probability = 1.0
     cfg.binary_shape_reward = True
+    cfg.flexible_shape_receivers = args.flexible_receivers
     cfg.observe_episode_time = False
     cfg.absolute_joint_positions = False
     cfg.integrate_joint_targets = True
@@ -97,9 +99,24 @@ def evaluate(args):
     for record in records.values():
         np.testing.assert_allclose(record["flat"], records["hold"]["flat"], atol=1e-6)
     panels = {name: report_result(state, targets, cells, np.ones(len(cases))) for name, state in records.items()}
-    result = {"case_id": cases.tolist(), "rollouts": panels}
+    result = {"case_id": cases.tolist(), "flexible_receivers": args.flexible_receivers, "rollouts": panels}
+    error_key = "final_mae_mm"
+    if args.flexible_receivers:
+        error_key = "final_goal_error_mm"
+        initial = torch.from_numpy(records["hold"]["flat"])
+        target = torch.from_numpy(targets)
+        receiver = surface_receiver_mask(initial, target)
+        for name, state in records.items():
+            error, _ = surface_goal_statistics(initial, target, torch.from_numpy(state["final"]), receiver)
+            error = 1000 * error
+            panels[name]["per_goal"][error_key] = [
+                float(value) if np.isfinite(value) else None for value in error.numpy()
+            ]
+            panels[name]["mean_final_goal_error_mm"] = (
+                float(error[torch.isfinite(error)].mean()) if error.isfinite().any() else None
+            )
     if "policy" in panels:
-        errors = {name: np.asarray(panel["per_goal"]["final_mae_mm"], dtype=float) for name, panel in panels.items()}
+        errors = {name: np.asarray(panel["per_goal"][error_key], dtype=float) for name, panel in panels.items()}
         margin_mm = 0.005
         distinguishes = (errors["policy"] + margin_mm < errors["hold"]) & (
             errors["policy"] + margin_mm < errors["wrong_goal"]
@@ -126,6 +143,7 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=64)
+    parser.add_argument("--flexible-receivers", action="store_true")
     parser.add_argument("--device", default="cuda:0")
     evaluate(parser.parse_args())
 

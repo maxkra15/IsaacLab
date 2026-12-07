@@ -34,6 +34,13 @@ The frozen paired evaluator starts from the same measured near-bed state for bot
 measured reference replay, holding, and the policy receiving the correct or alternative map. This
 tests whether changing the requested soil surface changes the actor's behavior.
 
+Pass `--flexible-receivers` to both training and evaluation to allow variation in the receiving pile.
+The observation adds a receiver mask. The reward compares net deposited volume inside that mask and
+cellwise height error elsewhere, including at the cut and wherever material spills. The training collector
+retains earlier starts and additional measured in-contact starts with 10–30% of the starting error left.
+Launch the benchmark with torchrun for synchronized SAC across workers. The environment and replay counts
+are per GPU, and the lead rank logs global metrics and saves the shared actor and critics.
+
 For a specified height profile, `balanced_surface_target` limits cuts at the tray floor and allocates
 the removed volume proportionally across explicit receiver cells on the equal-area grid. The balance
 sets a material budget. Tool reach, flow, and slope stability still determine whether a profile is attainable.

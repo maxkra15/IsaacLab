@@ -9,12 +9,16 @@ import argparse
 import hashlib
 import json
 import math
+import os
+from contextlib import ExitStack
 from pathlib import Path
+from time import perf_counter
 from types import SimpleNamespace
 
 import gymnasium as gym
 import numpy as np
 import torch
+import torch.distributed as dist
 from collect_hindsight import APPROACH, HORIZON, LOWER
 from rsl_rl.algorithms import SAC
 from rsl_rl.storage import ReplayBuffer
@@ -24,7 +28,7 @@ from tensordict import TensorDict
 from isaaclab.app import launch_simulation
 
 from isaaclab_tasks.contrib.franka_sand_shaping.shape_agent import FrankaSoilShapeSACCfg
-from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import settled_surface_success
+from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import settled_surface_success, surface_receiver_mask
 from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
 
 TASK = "IsaacContrib-Franka-SandShape-HeightField"
@@ -107,13 +111,16 @@ def collect(game, learner, args, random_policy):
 
 
 @torch.no_grad()
-def store(learner, collection, hindsight_probability):
+def store(learner, collection, hindsight_probability, flexible_receivers=False):
     """Relabel residual maps and terminal semantics when an attainable goal is available."""
     records, start, achieved, goal_tick, goal_reached, invalid, grid = collection
     n, cells = start.shape
-    first = ROBOT_FEATURES + cells
+    residual = slice(ROBOT_FEATURES + cells, ROBOT_FEATURES + 2 * cells)
+    receiver_features = slice(residual.stop, None)
     initial_grid = start.reshape(n, *grid)
     goal_grid = achieved.reshape_as(initial_grid)
+    receivers = surface_receiver_mask(initial_grid, goal_grid) if flexible_receivers else None
+    receiver_input = receivers.flatten(1).to(start.dtype) if receivers is not None else None
     offered = (goal_tick >= 0) & (torch.rand(n, device=start.device) < hindsight_probability)
     hindsight_active = offered.clone()
     relabeled = torch.zeros((), dtype=torch.long, device=start.device)
@@ -128,11 +135,15 @@ def store(learner, collection, hindsight_probability):
         other_next = next_obs.clone()
         past_height = surface(obs, cells)
         current_height = surface(next_obs, cells)
-        other[:, first:] = torch.where(hindsight_active[:, None], (achieved - past_height) / 0.02, obs[:, first:])
-        other_next[:, first:] = torch.where(
-            hindsight_active[:, None], (achieved - current_height) / 0.02, next_obs[:, first:]
-        )
-        reached = settled_surface_success(initial_grid, goal_grid, current_height.reshape_as(initial_grid))
+        use_hindsight = hindsight_active[:, None]
+        other[:, residual] = torch.where(use_hindsight, (achieved - past_height) / 0.02, obs[:, residual])
+        other_next[:, residual] = torch.where(use_hindsight, (achieved - current_height) / 0.02, next_obs[:, residual])
+        if receiver_input is not None:
+            other[:, receiver_features] = torch.where(use_hindsight, receiver_input, obs[:, receiver_features])
+            other_next[:, receiver_features] = torch.where(
+                use_hindsight, receiver_input, next_obs[:, receiver_features]
+            )
+        reached = settled_surface_success(initial_grid, goal_grid, current_height.reshape_as(initial_grid), receivers)
         success = hindsight_active & settled & reached
         synthetic_done = success | (tick >= goal_tick) | done
         add_transition(
@@ -152,7 +163,7 @@ def store(learner, collection, hindsight_probability):
 class ExperienceArchive:
     """Keep measured successful short bouts compact and sample them into native SAC replay."""
 
-    def __init__(self, path, flat_state, grid, device):
+    def __init__(self, path, flat_state, grid, device, flexible_receivers=False):
         with flat_state.open("rb") as stream:
             flat_sha = hashlib.file_digest(stream, "sha256").hexdigest()
         self.first_tick = APPROACH + LOWER
@@ -183,14 +194,11 @@ class ExperienceArchive:
             ):
                 raise ValueError("Invalid native proprioception, height map or normalized joint increments.")
             first = self.first_tick
-            valid = (
-                data["valid"]
-                & settled_surface_success(
-                    torch.from_numpy(height[:, first].astype(np.float32)),
-                    torch.from_numpy(goal),
-                    torch.from_numpy(goal),
-                ).numpy()
-            )
+            initial = torch.from_numpy(height[:, first].astype(np.float32))
+            target = torch.from_numpy(goal)
+            receivers = surface_receiver_mask(initial, target) if flexible_receivers else None
+            valid = data["valid"] & settled_surface_success(initial, target, target, receivers).numpy()
+            self.receivers = receivers[valid].to(device).flatten(1) if receivers is not None else None
             if not valid.any():
                 raise ValueError("No physical archive episode has a qualifying cut and deposit from the near start.")
             self.actions = torch.as_tensor(actions[valid, first:], device=device).clamp_(-1.0, 1.0)
@@ -218,10 +226,16 @@ class ExperienceArchive:
         robot = self.robot[rows]
         height = self.height[rows].float().flatten(2)
         actions = self.actions[rows]
-        observations = torch.cat((robot, height / 0.05, (goal[:, None] - height) / 0.02), dim=2)
+        observations = (robot, height / 0.05, (goal[:, None] - height) / 0.02)
         # The settled map is measured after the last action. Keep the last
         # proprioception for this terminal row; its value is never bootstrapped.
-        endpoint = torch.cat((robot[:, -1], goal / 0.05, torch.zeros_like(goal)), dim=1)
+        endpoint = (robot[:, -1], goal / 0.05, torch.zeros_like(goal))
+        if self.receivers is not None:
+            receivers = self.receivers[rows].to(goal.dtype)
+            observations = (*observations, receivers[:, None].expand(-1, robot.shape[1], -1))
+            endpoint = (*endpoint, receivers)
+        observations = torch.cat(observations, dim=2)
+        endpoint = torch.cat(endpoint, dim=1)
         continues = torch.zeros(n, dtype=torch.bool, device=goal.device)
         for tick in range(observations.shape[1] - 1):
             add_transition(
@@ -237,7 +251,7 @@ class ExperienceArchive:
         return n
 
 
-def agent_config(args):
+def agent_config(args, multi_gpu):
     cfg = FrankaSoilShapeSACCfg()
     cfg.algorithm.class_name = "SAC"
     cfg.algorithm.critic_loss_type = "mse"
@@ -249,7 +263,7 @@ def agent_config(args):
     cfg.algorithm.use_cuda_graph = not args.eager
     cfg.actor.distribution_cfg.init_std = 0.30
     native = cfg.to_dict()
-    native["multi_gpu"] = None
+    native["multi_gpu"] = multi_gpu
     return native
 
 
@@ -263,65 +277,100 @@ def load_policy(path, observation, device):
     return model.eval()
 
 
-def train(args):
+def train(args, multi_gpu):
+    rank = multi_gpu["global_rank"] if multi_gpu else 0
+    world_size = multi_gpu["world_size"] if multi_gpu else 1
+    total_envs = world_size * args.num_envs
+    torch.manual_seed(args.seed + rank)
     cfg = parse_env_cfg(TASK, device=args.device, num_envs=args.num_envs)
-    cfg.seed = args.seed
+    cfg.seed = args.seed + rank
     cfg.flat_state_file = str(args.flat_state)
     cfg.contact_reset_file = str(args.reset_bank)
     cfg.contact_reset_sgs = True
     cfg.reset_bank_probability = args.contact_probability
     cfg.binary_shape_reward = True
+    cfg.flexible_shape_receivers = args.flexible_receivers
     cfg.absolute_joint_positions = False
     cfg.integrate_joint_targets = True
     cfg.observe_episode_time = False
     cfg.decimation = round(1 / (CONTROL_HZ * cfg.sim.dt))
     cfg.episode_length_s = args.steps * (cfg.sim.dt * cfg.decimation)
-    args.output.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        args.output.mkdir(parents=True, exist_ok=True)
     archive = None
     if args.experience_archive:
-        archive = ExperienceArchive(args.experience_archive, args.flat_state, cfg.heightmap_shape, args.device)
-    native = agent_config(args)
+        archive = ExperienceArchive(
+            args.experience_archive, args.flat_state, cfg.heightmap_shape, args.device, args.flexible_receivers
+        )
+    native = agent_config(args, multi_gpu)
     info = {
         "actor": native["actor"],
         "action": "seven normalized increments of the integrated joint targets",
         "joint_position_step_rad": cfg.joint_position_step,
         "control_hz": CONTROL_HZ,
         "observe_episode_time": cfg.observe_episode_time,
+        "flexible_receivers": args.flexible_receivers,
+        "world_size": world_size,
+        "total_envs": total_envs,
         "experience_archive": (
             {**archive.metadata, "archive_period_bouts": args.archive_every} if archive is not None else None
         ),
         "settings": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
     }
-    (args.output / "config.json").write_text(json.dumps(info, indent=2) + "\n")
+    if rank == 0:
+        (args.output / "config.json").write_text(json.dumps(info, indent=2) + "\n")
     with (
         launch_simulation(cfg, {"headless": True, "visualizer": "none"}),
         gym.make(TASK, cfg=cfg) as game,
-        (args.output / "metrics.jsonl").open("w") as log,
+        ExitStack() as cleanup,
     ):
+        log = cleanup.enter_context((args.output / "metrics.jsonl").open("w")) if rank == 0 else None
+        run = None
+        if rank == 0 and args.wandb_project:
+            import wandb
+
+            run = wandb.init(project=args.wandb_project, name=args.wandb_run_name, dir=str(args.output), config=info)
+            cleanup.callback(run.finish)
         env = game.unwrapped
         observation = game.reset()[0]["policy"]
         dimensions = SimpleNamespace(num_envs=env.num_envs, num_actions=7)
         learner = SAC.construct_algorithm(pack(observation), dimensions, native, args.device)
-        if args.checkpoint:
+        cleanup.callback(learner.release_cuda_graphs)
+        if args.checkpoint and rank == 0:
             checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=True)
             learner.load(checkpoint, load_cfg={"actor": True, "critic": True}, strict=True)
+        learner.train_mode()
+        if multi_gpu is not None:
+            print(f"Rank {rank}/{world_size} synchronizing native SAC on {args.device}", flush=True)
+            learner.broadcast_parameters()
         initial_archived_episodes = 0
         if archive is not None:
             for _ in range(ARCHIVE_PREFILL_BATCHES):
                 initial_archived_episodes += archive.insert(learner.storage)
         for iteration in range(1, args.iterations + 1):
+            began = perf_counter()
+            previous_steps = learner.num_env_steps
             collection = collect(game, learner, args, random_policy=iteration <= args.random_bouts)
-            metrics = store(learner, collection, args.hindsight).tolist()
+            counts = store(learner, collection, args.hindsight, args.flexible_receivers)
             archived_episodes = initial_archived_episodes if iteration == 1 else 0
             if archive is not None and iteration % args.archive_every == 0:
                 archived_episodes += archive.insert(learner.storage)
             losses, stats = learner.update()
-            success, invalid, achieved, relabeled, hindsight_hits = metrics
+            counts = torch.cat((counts, counts.new_tensor((archived_episodes, learner.storage.size))))
+            if multi_gpu is not None:
+                dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+            if rank != 0:
+                continue
+            success, invalid, achieved, relabeled, hindsight_hits, archived_episodes, replay_transitions = (
+                counts.tolist()
+            )
+            step_rate = (learner.num_env_steps - previous_steps) * total_envs / (perf_counter() - began)
             row = dict(
                 iteration=iteration,
-                control_steps=learner.num_env_steps * args.num_envs,
-                replay_transitions=learner.storage.size,
-                episodes=args.num_envs,
+                control_steps=learner.num_env_steps * total_envs,
+                control_steps_per_second=step_rate,
+                replay_transitions=replay_transitions,
+                episodes=total_envs,
                 success=success,
                 invalid=invalid,
                 physically_achieved=achieved,
@@ -333,15 +382,38 @@ def train(args):
             )
             log.write(json.dumps(row, allow_nan=False) + "\n")
             log.flush()
+            if run is not None:
+                run.log(
+                    {
+                        "Soil/success_rate": success / total_envs,
+                        "Soil/achieved_rate": achieved / total_envs,
+                        "Soil/invalid_rate": invalid / total_envs,
+                        "Soil/hindsight_transitions": relabeled,
+                        "Soil/hindsight_success": hindsight_hits,
+                        "Soil/archived_episodes": archived_episodes,
+                        "Train/control_steps": row["control_steps"],
+                        "Train/control_steps_per_second": step_rate,
+                        "Train/replay_transitions": replay_transitions,
+                        **{f"Rank0Loss/{key}": value for key, value in losses.items()},
+                        **{f"Rank0/{key}": value for key, value in stats.items()},
+                    },
+                    step=iteration,
+                )
             if iteration == 1 or iteration % args.log_every == 0 or iteration == args.iterations:
                 print(
-                    f"Bout {iteration}: {success}/{args.num_envs} real, "
+                    f"Bout {iteration}: {success}/{total_envs} real, "
                     f"{achieved} physical goals, {relabeled} hindsight transitions, "
-                    f"{hindsight_hits} hindsight successes, {archived_episodes} archived, {invalid} invalid",
+                    f"{hindsight_hits} hindsight successes, {archived_episodes} archived, {invalid} invalid, "
+                    f"{step_rate:,.0f} control steps/s",
                     flush=True,
                 )
             if iteration % args.save_every == 0 or iteration == args.iterations:
-                torch.save({**learner.save(), "iter": iteration, "infos": info}, args.output / f"model_{iteration}.pt")
+                checkpoint_path = args.output / f"model_{iteration}.pt"
+                write_path = checkpoint_path.with_suffix(".tmp")
+                torch.save({**learner.save(), "iter": iteration, "infos": info}, write_path)
+                write_path.replace(checkpoint_path)
+                if run is not None:
+                    run.save(str(checkpoint_path), base_path=str(args.output), policy="now")
 
 
 def main():
@@ -354,7 +426,7 @@ def main():
     parser.add_argument("--archive-every", type=int, default=ARCHIVE_PERIOD, help="Bouts between archive batches.")
     parser.add_argument("--seed", type=int, default=31047)
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--num-envs", type=int, default=128)
+    parser.add_argument("--num-envs", type=int, default=128, help="Physical trays per GPU.")
     parser.add_argument("--steps", type=int, default=48)
     parser.add_argument("--iterations", type=int, default=200)
     parser.add_argument("--random-bouts", type=int, default=8)
@@ -369,6 +441,11 @@ def main():
     parser.add_argument("--save-every", type=int, default=20)
     parser.add_argument("--log-every", type=int, default=5)
     parser.add_argument("--eager", action="store_true")
+    parser.add_argument(
+        "--flexible-receivers", action="store_true", help="Allow material within each receiving region."
+    )
+    parser.add_argument("--wandb-project")
+    parser.add_argument("--wandb-run-name")
     args = parser.parse_args()
     if (
         min(
@@ -395,7 +472,19 @@ def main():
         parser.error("Use a relative exploration amplitude in (0, 1] and a positive deformation cutoff.")
     if not args.device.startswith("cuda"):
         parser.error("Use a CUDA device for the GPU height-field environment.")
-    train(args)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size == 1:
+        train(args, None)
+        return
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    args.device = f"cuda:{local_rank}"
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="nccl")
+    try:
+        train(args, {"global_rank": rank, "local_rank": local_rank, "world_size": world_size})
+    finally:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

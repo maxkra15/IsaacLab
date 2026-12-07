@@ -10,13 +10,64 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.nn.functional as F
 
 _MIN_INITIAL_MAE = 0.000015
 _REGION_HEIGHT = 0.0005
 _MAX_ERROR_FRACTION = 0.45
 
 
-def settled_surface_success(initial: torch.Tensor, target: torch.Tensor, surface: torch.Tensor) -> torch.Tensor:
+def surface_receiver_mask(initial: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Mark cells around requested deposition while preserving the requested cuts."""
+    change = target - initial
+    fill = (change >= _REGION_HEIGHT).reshape(-1, 1, *change.shape[-2:])
+    nearby = F.max_pool2d(fill.to(target.dtype), kernel_size=3, stride=1, padding=1).reshape_as(change)
+    return (nearby > 0) & (change > -_REGION_HEIGHT)
+
+
+def surface_goal_statistics(
+    initial: torch.Tensor, target: torch.Tensor, surface: torch.Tensor, receiver_mask: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return mean error in metres and the cut-and-fill tolerance result.
+
+    With a receiver mask, compare the net deposited volume inside the region.
+    Outside it, continue scoring cellwise height error, including spill.
+    """
+    change = target - initial
+    requested = change.abs()
+    residual = (target - surface).abs()
+    dims = (-2, -1)
+    count = change.shape[-2] * change.shape[-1]
+    cut = change <= -_REGION_HEIGHT
+    if receiver_mask is None:
+        fill = change >= _REGION_HEIGHT
+        requested_fill = (requested * fill).sum(dims)
+        residual_fill = (residual * fill).sum(dims)
+        requested_total = requested.sum(dims)
+        residual_total = residual.sum(dims)
+    else:
+        requested_fill = (change * receiver_mask).sum(dims)
+        deposited = ((surface - initial) * receiver_mask).sum(dims)
+        residual_fill = (requested_fill - deposited).abs()
+        requested_total = (requested * ~receiver_mask).sum(dims) + requested_fill.abs()
+        residual_total = (residual * ~receiver_mask).sum(dims) + residual_fill
+    requested_cut = (requested * cut).sum(dims)
+    passed = (
+        (requested_total >= _MIN_INITIAL_MAE * count)
+        & torch.isfinite(requested_total)
+        & torch.isfinite(residual_total)
+        & (requested_cut > 0.0)
+        & (requested_fill > 0.0)
+        & (residual_total <= _MAX_ERROR_FRACTION * requested_total)
+        & ((residual * cut).sum(dims) <= _MAX_ERROR_FRACTION * requested_cut)
+        & (residual_fill <= _MAX_ERROR_FRACTION * requested_fill)
+    )
+    return residual_total / count, passed
+
+
+def settled_surface_success(
+    initial: torch.Tensor, target: torch.Tensor, surface: torch.Tensor, receiver_mask: torch.Tensor | None = None
+) -> torch.Tensor:
     """Check whole-tray, cut-region, and fill-region height errors after settling.
 
     The maps contain absolute heights in metres on the last two axes. The start
@@ -26,26 +77,7 @@ def settled_surface_success(initial: torch.Tensor, target: torch.Tensor, surface
     those regions, relative to that episode's starting surface. The caller checks
     whether the tool has cleared the bed and the soil is settled.
     """
-    change = target - initial
-    requested = change.abs()
-    residual = (target - surface).abs()
-    cut = change <= -_REGION_HEIGHT
-    fill = change >= _REGION_HEIGHT
-
-    requested_total = requested.sum((-2, -1))
-    residual_total = residual.sum((-2, -1))
-    requested_cut = (requested * cut).sum((-2, -1))
-    requested_fill = (requested * fill).sum((-2, -1))
-    return (
-        (requested_total >= _MIN_INITIAL_MAE * change.shape[-2] * change.shape[-1])
-        & torch.isfinite(requested_total)
-        & torch.isfinite(residual_total)
-        & (requested_cut > 0.0)
-        & (requested_fill > 0.0)
-        & (residual_total <= _MAX_ERROR_FRACTION * requested_total)
-        & ((residual * cut).sum((-2, -1)) <= _MAX_ERROR_FRACTION * requested_cut)
-        & ((residual * fill).sum((-2, -1)) <= _MAX_ERROR_FRACTION * requested_fill)
-    )
+    return surface_goal_statistics(initial, target, surface, receiver_mask)[1]
 
 
 def balanced_surface_target(

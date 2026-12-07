@@ -116,12 +116,13 @@ def collect(game, draws, noise, stride, record_bank):
         delta = (inverse @ twist[..., None]).squeeze(-1) + perturbation
         step(env._joint_target + delta.clamp(-0.065, 0.065))
         contact_seen.logical_or_(env.soil.reaction[:, 2] > CONTACT_FORCE)
-        if (frame + 1) % 3 == 0:
+        if (frame + 1) % 3 == 0 or (record_bank and frame >= EXPLORE - 5):
             contacts.append(snapshot(env) if record_bank else env.soil.reaction[:, 2].clone())
             contact_surfaces.append(env.surface.clone())
             contact_ticks.append(len(commands))
 
     end = env.tool_pose_e.clone()
+    before_lift = env.surface.clone()
     above_end = torch.cat((end[:, :2], bed_z[:, None] + 0.057), dim=1)
     interpolate(end[:, :3], above_end, end[:, 3:], LIFT)
     for _ in range(SETTLE):
@@ -138,19 +139,22 @@ def collect(game, draws, noise, stride, record_bank):
     moved_cells = (change.abs() >= MIN_CHANGE).sum((1, 2))
     intermediate = torch.stack(contact_surfaces, dim=1)
     remaining = (target[:, None] - intermediate).abs()
-    remaining_fraction = remaining.mean((2, 3)) / change.abs().mean((1, 2))[:, None].clamp_min(1.0e-6)
+    remaining_mae = remaining.mean((2, 3))
+    remaining_fraction = remaining_mae / change.abs().mean((1, 2))[:, None].clamp_min(1.0e-6)
     contact_force = torch.stack([item["reaction"][:, 2] if record_bank else item for item in contacts], dim=1)
     eligible = (
         (contact_force > CONTACT_FORCE)
         & (remaining.amax((2, 3)) >= 0.002)
-        & (remaining.mean((2, 3)) >= 0.000015)
+        & (remaining_mae >= 0.000015)
         & (remaining_fraction <= 1.35)
     )
+    ticks = ids.new_tensor(contact_ticks)
+    middle = eligible & ((ticks - APPROACH - LOWER) % 3 == 0)
     valid = (
         ~terminated
         & near_ok
         & contact_seen
-        & eligible.any(1)
+        & middle.any(1)
         & (moved_cells >= 6)
         & (cut.amax((1, 2)) >= 0.002)
         & (deposit.amax((1, 2)) >= 0.002)
@@ -174,21 +178,49 @@ def collect(game, draws, noise, stride, record_bank):
     }
     bank = {}
     if record_bank:
-        # Use a near start and one physical contact with meaningful remaining work.
+        # Keep an approach and a mid-stroke state, then add a later contact
+        # when the remaining exploration advanced the goal before any lift.
         lane = valid.nonzero().flatten()
-        score = (remaining_fraction - 0.45).abs().masked_fill(~eligible, torch.inf)
-        frame = score[lane].argmin(1)
-        ticks = ids.new_tensor(contact_ticks)
+        mid_frame = (remaining_fraction - 0.45).abs().masked_fill(~middle, torch.inf)[lane].argmin(1)
+        contact_poses = torch.stack([row["previous_pose"] for row in contacts], dim=1)
+        travel = (end[:, None, :2] - contact_poses[..., :2]).norm(dim=2)
+        pre_lift_mae = (target - before_lift).abs().mean((1, 2))
+        late = (
+            eligible
+            & (remaining_fraction >= 0.10)
+            & (remaining_fraction <= 0.30)
+            & (travel >= 0.006)
+            & (pre_lift_mae[:, None] <= 0.75 * remaining_mae)
+        )
+        late[lane, mid_frame] = False
+        late_lane = (valid & late.any(1)).nonzero().flatten()
+        late_frame = (remaining_fraction - 0.20).abs().masked_fill(~late, torch.inf)[late_lane].argmin(1)
+        contact_lanes = torch.cat((lane, late_lane))
+        contact_frames = torch.cat((mid_frame, late_frame))
+        source_lanes = torch.cat((lane, contact_lanes))
         bank = {
-            key: torch.cat((value[lane], torch.stack([row[key] for row in contacts], dim=1)[lane, frame]))
+            key: torch.cat(
+                (
+                    value[lane],
+                    torch.stack([row[key] for row in contacts], dim=1)[contact_lanes, contact_frames],
+                )
+            )
             for key, value in near.items()
         }
         bank.update(
-            target=target[lane].repeat(2, 1, 1),
-            lane=lane.repeat(2),
-            reset_kind=torch.cat((torch.zeros_like(lane), torch.ones_like(lane))).to(torch.uint8),
-            control=torch.cat((torch.full_like(lane, APPROACH + LOWER), ticks[frame])),
-            remaining_fraction=torch.cat((torch.ones_like(lane, dtype=flat.dtype), remaining_fraction[lane, frame])),
+            target=target[source_lanes],
+            current_surface=torch.cat((near_surface[lane], intermediate[contact_lanes, contact_frames])),
+            soil_volume_m3=bank["height"].sum((1, 2)) * (cell_area / 4.0),
+            near_completion=torch.arange(len(source_lanes), device=env.device) >= 2 * len(lane),
+            lane=source_lanes,
+            reset_kind=torch.cat((torch.zeros_like(lane), torch.ones_like(contact_lanes))).to(torch.uint8),
+            control=torch.cat((torch.full_like(lane, APPROACH + LOWER), ticks[contact_frames])),
+            remaining_fraction=torch.cat(
+                (
+                    torch.ones_like(lane, dtype=flat.dtype),
+                    remaining_fraction[contact_lanes, contact_frames],
+                )
+            ),
         )
     return routes, bank
 
