@@ -1,5 +1,44 @@
 # Goal-conditioned soil shaping
 
+## Train one policy on randomized height maps
+
+One actor reads the current 28 × 32 surface, the difference from the desired surface, and the Franka state
+at every control step. It outputs seven absolute joint positions at 15 Hz. Randomized references generate
+physically achieved goals and matched intermediate starts. Their paths, ordering, and phase are absent from
+the policy input. The same actor first imitates measured joint commands and then trains with PPO using only
+the existing discounted surface-error reward.
+
+Collect one to four cuts with continuously sampled offsets, headings, depth, curvature and tool yaw.
+Retain flat-bed targets independently of the contact reset pool so destinations with more saved starts do
+not occur more frequently on flat beds. Collect validation and evaluation under separate seeds.
+
+```bash
+bench=scripts/benchmarks/soil_shaping
+work=logs/soil-goal-policy
+bed=/path/to/flat.npz
+mkdir -p "$work"
+uv run --no-sync python "$bench/collect_random_goals.py" --flat-state "$bed" \
+    --split train --count 4096 --batch 256 --output "$work/train.npz" \
+    --contact-output "$work/contact-starts.npz"
+for split in validation eval; do
+    uv run --no-sync python "$bench/collect_random_goals.py" --flat-state "$bed" \
+        --split "$split" --count 128 --output "$work/$split.npz"
+done
+uv run --no-sync python "$bench/joint_goal_policy.py" fit --flat-state "$bed" \
+    --train "$work/train.npz" --validation "$work/validation.npz" --output "$work/policy.pt"
+uv run --no-sync python "$bench/joint_goal_policy.py" eval --flat-state "$bed" \
+    --archive "$work/eval.npz" --checkpoint "$work/policy.pt" --output "$work/eval.json"
+```
+
+For distributed PPO, use the benchmark's `train.yaml.jinja` with a staged `joint_goal_workflow`.
+The stage provides `contact-starts.npz`, the RSL-RL checkpoint `policy.pt`, a source patch against the pinned
+repository revision, and a `SHA256SUMS` manifest for those files. The launcher verifies these inputs on
+each node. With `contact_reset_probability=0.5`, approximately half the episodes still start from a flat bed.
+Evaluate on the frozen goals with the tool starting from home, including reference replay, holding, and the
+wrong-map control. Report per-pass-count performance and the final surface error.
+
+## Earlier timed-policy experiments
+
 A Franka Panda shapes a 56 × 70 cm sand bed with a rounded tool. A request is an absolute 28 × 32 height map. To construct physically feasible training requests, replay the data-collection motions in the analytical height field and record the settled surface and absolute joint references. The learned policy receives a map with the intended cut and deposit and elapsed control time. It emits one seven-joint position target at 15 Hz.
 
 The scorer uses the first physical episode on each tray. A success requires at least 55% reduction in whole-bed mean absolute height error, clearance of the tool, and settled soil. For paired requests, it also cross-scores the two settlements against both targets and measures first contact relative to the two respective cut regions. Reference replay qualifies targets, and holding the arm and swapping the goal provide controls.

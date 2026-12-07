@@ -60,7 +60,7 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     is_finite_horizon = True
     compute_final_obs = True
     contact_reset_file: str | None = None
-    """Optional bank of achieved targets and measured tool-contact states mixed with flat starts."""
+    """Optional bank of measured contact starts and their goals, with optional separate flat-start goals."""
     flat_state_file: str | None = None
     """Use the measured MPM flat surface and arm reset when a matched snapshot is available."""
 
@@ -222,6 +222,18 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
                 if not n or array.shape != (n, *tail) or array.dtype != np.float32 or not np.isfinite(array).all():
                     raise ValueError(f"Invalid physical contact bank array: {name}.")
                 bank[name] = torch.as_tensor(array, device=self.device)
+            if "flat_targets" in data:
+                flat_targets = data["flat_targets"]
+                if (
+                    flat_targets.ndim != 3
+                    or flat_targets.shape[1:] != self.surface.shape[1:]
+                    or len(flat_targets) == 0
+                    or flat_targets.dtype != np.float32
+                    or not np.isfinite(flat_targets).all()
+                    or (flat_targets < self._bed_floor_z).any()
+                ):
+                    raise ValueError("Expected nonempty, finite flat-start targets on the same height grid.")
+                bank["flat_targets"] = torch.as_tensor(flat_targets, device=self.device)
         if (bank["reaction"][:, 2] <= 0).any() or (bank["height"] < 0).any():
             raise ValueError("Every bank row must contain physical soil contact and nonnegative column heights.")
         return bank
@@ -331,9 +343,14 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             self.soil.previous_pose[ids] = torch.where(contact[:, None], bank["previous_pose"][rows], previous)
             h, w = self.cfg.heightmap_shape
             self.surface[ids] = fine.view(count, h, 2, w, 2).mean((2, 4)) + self._bed_floor_z
+            target = bank["target"][rows]
+            if "flat_targets" in bank:
+                flat_rows = (draws[:, 0] * len(bank["flat_targets"])).long()
+                target = torch.where(contact[:, None, None], target, bank["flat_targets"][flat_rows])
+                rows = torch.where(contact, rows, len(bank["height"]) + flat_rows)
             self.shape_task.case_ids[ids] = rows
             self.shape_task.family[ids] = 6
-            self.shape_task.reset_target(ids, self.surface[ids], bank["target"][rows])
+            self.shape_task.reset_target(ids, self.surface[ids], target)
         self._previous_surface[ids] = self.surface[ids]
 
     def step(self, action):

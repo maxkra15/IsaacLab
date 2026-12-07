@@ -288,6 +288,8 @@ class FrankaSandShapeWorkspaceEnvCfg(DirectRLEnvCfg):
     integrate_joint_targets: bool = False
     """Accumulate joint increments from the previous position command; a zero action holds that command."""
     goal_depth: float = 0.012
+    observe_episode_time: bool = True
+    """Expose the remaining control budget in the full-surface observation."""
     goal_radii: tuple[float, float] | None = (0.22, 0.84)
     """Radial limits for reachable goal footprints in meters."""
     terminate_on_success: bool = True

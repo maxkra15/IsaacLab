@@ -46,6 +46,20 @@ case ${MPM_PROFILE:-default} in
 esac
 if [[ -n ${CHECKPOINT_URL:-} ]]; then checkpoint_args=(--checkpoint "$work/warm-start.pt" --no-resume_optimizer_state); fi
 if [[ -n ${TRAINING_GOALS_URL:-} ]]; then config_args+=("env.training_goals_file=$work/training-goals.npz"); fi
+if [[ -n ${JOINT_GOAL_INPUT:-} ]]; then
+    [[ $TASK_ID == IsaacContrib-Franka-SandShape-HeightField ]]
+    [[ -z ${CONTACT_BANK_INPUT:-}${CHECKPOINT_URL:-}${TRAINING_GOALS_URL:-} ]]
+    (cd "$JOINT_GOAL_INPUT" && sha256sum -c SHA256SUMS)
+    checkpoint_args=(--checkpoint "$JOINT_GOAL_INPUT/policy.pt" --no-resume_optimizer_state)
+    agent_args=(--agent rsl_rl_joint_ppo_cfg_entry_point)
+    config_args+=("env.contact_reset_file=$JOINT_GOAL_INPUT/contact-starts.npz"
+                  "env.reset_bank_probability=$CONTACT_RESET_PROBABILITY"
+                  "env.episode_length_s=$JOINT_GOAL_HORIZON" env.decimation=8
+                  env.absolute_joint_positions=true env.observe_episode_time=false env.shaping_discount=0.997
+                  'agent.actor.hidden_dims=[384,256,128]' agent.num_steps_per_env=64
+                  agent.algorithm.gamma=0.997 agent.algorithm.lam=0.97)
+    cp "$JOINT_GOAL_INPUT/SHA256SUMS" "$TRAIN_OUTPUT/joint-goal-input.sha256"
+fi
 add_positive_override() {
     local key=$1 value=$2 normalized
     if [[ -z $value ]]; then return; fi
@@ -65,6 +79,9 @@ git init -q IsaacLab
 git -C IsaacLab fetch -q --depth=1 https://github.com/maxkra15/IsaacLab.git "$LAB_REV"
 git -C IsaacLab checkout -q --detach FETCH_HEAD
 test "$(git -C IsaacLab rev-parse HEAD)" = "$LAB_REV"
+if [[ -n ${JOINT_GOAL_INPUT:-} ]]; then
+    git -C IsaacLab apply "$JOINT_GOAL_INPUT/source.patch"
+fi
 cd IsaacLab
 export UV_PYTHON_PREFERENCE=only-system UV_PYTHON=/usr/bin/python3.12 UV_PROJECT_ENVIRONMENT="$PWD/.venv"
 curl -fsSL --retry 4 https://astral.sh/uv/0.12.9/install.sh -o "$work/install-uv.sh"

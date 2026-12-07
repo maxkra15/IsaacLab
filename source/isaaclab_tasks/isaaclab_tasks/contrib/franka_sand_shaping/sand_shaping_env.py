@@ -163,6 +163,11 @@ class FrankaShaperArm:
                 datum=self.cfg.scene.trays.spawn.sand_top_z,
             )
             return {"policy": policy}
+        remaining = (
+            1.0 - self.episode_length_buf / self.max_episode_length
+            if self.cfg.observe_episode_time
+            else self.surface.new_ones(self.num_envs)
+        )
         return {
             "policy": self.shape_task.observations(
                 self.surface,
@@ -170,7 +175,7 @@ class FrankaShaperArm:
                 velocity,
                 feedback,
                 tip,
-                1.0 - self.episode_length_buf / self.max_episode_length,
+                remaining,
             )
         }
 

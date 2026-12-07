@@ -29,11 +29,19 @@ workflow:
       {% if contact_bank_workflow %}
       - task: "{{contact_bank_workflow}}:stage"
       {% endif %}
+      {% if joint_goal_workflow %}
+      - task: "{{joint_goal_workflow}}:stage"
+      {% endif %}
       environment:
         RUNTIME_INPUT: "{{input:0}}"
         {% if contact_bank_workflow %}
         CONTACT_BANK_INPUT: "{{input:1}}"
         CONTACT_BANK_SHA256: "{{contact_bank_sha256}}"
+        CONTACT_RESET_PROBABILITY: "{{contact_reset_probability}}"
+        {% endif %}
+        {% if joint_goal_workflow %}
+        JOINT_GOAL_INPUT: "{{input:1}}"
+        JOINT_GOAL_HORIZON: "{{joint_goal_horizon}}"
         CONTACT_RESET_PROBABILITY: "{{contact_reset_probability}}"
         {% endif %}
         TRAIN_OUTPUT: "{{output}}"
@@ -82,6 +90,8 @@ default-values:
   contact_bank_workflow: ""
   contact_bank_sha256: ""
   contact_reset_probability: 0.75
+  joint_goal_workflow: ""
+  joint_goal_horizon: 18.8
   task: IsaacContrib-Franka-SandShape-MPM
   mpm_profile: default
   platform: ovx-l40
