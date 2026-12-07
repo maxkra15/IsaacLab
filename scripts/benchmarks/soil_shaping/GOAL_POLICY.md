@@ -45,3 +45,17 @@ The training splits include straight strokes, arcs, corners, S-bends, loops and 
 | Spirals and crossings outside the training set | 4/192 |
 
 The 48 matched pairs on the independent S-bend and loop panel held the reset fixed. The policy contacted the requested side in 96/96 rollouts and met the settled-surface threshold in 91/96. With the two target maps swapped, 0/96 rollouts met that threshold against the original targets. The flat-bed controller takes its surface request at reset and uses an elapsed control index to select each learned joint command. These scores establish target selection and shape execution from a standard reset. Live correction and recovery require separate physical tests.
+
+To broaden winding and crossing coverage, add 6,144 training cases from `collect_continuous_geometry.py --split train --count 6144 --batch 192` and train with `--updates 32000 --rank 72` on the resulting combined archive. On the same frozen panels, this model achieved 191/192 straight, arc and corner requests, 166/192 S-bends and loops, and 83/192 spirals and crossings. The additional training curves have related winding and crossing geometry. The test cases and their parameterization are held out.
+
+## Adapt the request to a partly shaped bed
+
+`residual_recovery.py` registers the two simulated overhead views to the same grid and uses the requested height minus measured height where either camera can see the sand. For hidden cells, it estimates the remaining fraction from observed neighboring cells. The learned joint policy receives this estimated residual at reset. Both views model geometric arm occlusion in simulation and use metric heights where visible.
+
+```bash
+uv run --no-sync python "$bench/evaluate_missing_stroke.py" --flat-state "$bed" \
+    --archive "$work/test.npz" --checkpoint "$work/model.pt" \
+    --output "$work/recovery.json"
+```
+
+The benchmark independently replays two disjoint strokes. It restores either stroke alone and returns the arm to the identical home pose. Both resets request the same final surface. The policy completed 54/64 with two registered views and 42/64 with one view. Presenting frozen flat-bed depth yielded 0/64 completions. The two-view controller first contacted the unfinished side in 63/64 trials. This tests the use of an initial depth observation. Replanning from depth during a stroke remains a separate experiment.
