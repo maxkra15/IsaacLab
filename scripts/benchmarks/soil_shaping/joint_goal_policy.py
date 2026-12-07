@@ -121,6 +121,24 @@ def fit(args):
         raise ValueError("Validation must use the training grid and episode length.")
     input_size = ROBOT_FEATURES + 2 * train["target"][0].numel()
     actor, critic = make_models(input_size, args.hidden_dims, device, args.initial_std)
+    center = scale = None
+    if args.standardize:
+        # Cover each trajectory equally while keeping different phases in the statistic.
+        cases = torch.arange(len(train["target"]), device=device).repeat_interleave(4)
+        fractions = (torch.arange(4, device=device) + 0.5).tile(len(train["target"])) / 4
+        sampled = [
+            demonstration_batch(train, case_ids, phase)[0]["policy"]
+            for case_ids, phase in zip(cases.split(2048), fractions.split(2048), strict=True)
+        ]
+        std, center = torch.std_mean(torch.cat(sampled), dim=0, correction=0)
+        del sampled
+        scale = std.clamp_min(0.03)
+
+    def standardize(obs):
+        if scale is not None:
+            obs["policy"].sub_(center).div_(scale)
+        return obs
+
     with torch.no_grad():
         actor.mlp[-1].bias.copy_(train["commands"][:, 0].mean(0))
     optimizer = torch.optim.AdamW(actor.parameters(), lr=args.learning_rate, capturable=device.type == "cuda")
@@ -128,7 +146,7 @@ def fit(args):
     def update():
         cases = torch.randint(len(train["target"]), (args.batch_size,), device=device)
         obs, desired, weights, _ = demonstration_batch(train, cases, torch.rand(len(cases), device=device))
-        difference = (actor(obs) - desired) / JOINT_POSITION_STEP
+        difference = (actor(standardize(obs)) - desired) / JOINT_POSITION_STEP
         loss = (weights * difference.square().mean(1)).sum() / weights.sum()
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -152,6 +170,7 @@ def fit(args):
         "route_ticks": horizon,
         "observe_episode_time": False,
         "initial_std_rad": args.initial_std,
+        "standardized_during_fit": args.standardize,
         "seed": args.seed,
     }
     best = float("inf")
@@ -163,7 +182,7 @@ def fit(args):
                 totals = torch.zeros(3, device=device)
                 for cases, phase in zip(check_cases.split(2048), check_fractions.split(2048), strict=True):
                     obs, desired, weights, held = demonstration_batch(validation, cases, phase)
-                    error = weights * (actor(obs) - desired).square().mean(1)
+                    error = weights * (actor(standardize(obs)) - desired).square().mean(1)
                     hold = weights * (held - desired).square().mean(1)
                     totals += torch.stack((error.sum(), hold.sum(), weights.sum()))
             mse, hold_mse = (totals[:2] / totals[2]).tolist()
@@ -174,9 +193,15 @@ def fit(args):
             if mse < best:
                 best = mse
                 info["selected_update"] = i
+                actor_state = actor.state_dict()
+                if scale is not None:
+                    # Fold input whitening into the stock first linear layer.
+                    weight = actor_state["mlp.0.weight"] / scale
+                    actor_state["mlp.0.weight"] = weight
+                    actor_state["mlp.0.bias"] = actor_state["mlp.0.bias"] - weight @ center
                 torch.save(
                     {
-                        "actor_state_dict": actor.state_dict(),
+                        "actor_state_dict": actor_state,
                         "critic_state_dict": critic.state_dict(),
                         "iter": 0,
                         "infos": info,
@@ -392,6 +417,7 @@ def main():
     fit_parser.add_argument("--learning-rate", type=float, default=3e-4)
     fit_parser.add_argument("--initial-std", type=float, default=0.04, help="PPO exploration scale in radians.")
     fit_parser.add_argument("--batch-size", type=int, default=1024)
+    fit_parser.add_argument("--standardize", action="store_true", help="Scale inputs during fit and fold into weights.")
     eval_parser = subcommands.add_parser("eval", help="Score learned, replayed, held and wrong-goal rollouts.")
     eval_parser.add_argument("--archive", type=Path, required=True)
     eval_parser.add_argument("--checkpoint", type=Path, required=True)

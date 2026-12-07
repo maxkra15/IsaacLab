@@ -57,7 +57,8 @@ if [[ -n ${JOINT_GOAL_INPUT:-} ]]; then
                   "env.episode_length_s=$JOINT_GOAL_HORIZON" env.decimation=8
                   env.absolute_joint_positions=true env.observe_episode_time=false env.shaping_discount=0.997
                   'agent.actor.hidden_dims=[384,256,128]' agent.num_steps_per_env=64
-                  agent.algorithm.gamma=0.997 agent.algorithm.lam=0.97)
+                  agent.algorithm.gamma=0.997 agent.algorithm.lam=0.97
+                  agent.algorithm.learning_rate=1e-5 agent.algorithm.schedule=fixed)
     cp "$JOINT_GOAL_INPUT/SHA256SUMS" "$TRAIN_OUTPUT/joint-goal-input.sha256"
 fi
 add_positive_override() {

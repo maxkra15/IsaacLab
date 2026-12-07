@@ -25,7 +25,7 @@ for split in validation eval; do
         --split "$split" --count 128 --output "$work/$split.npz"
 done
 uv run --no-sync python "$bench/joint_goal_policy.py" fit --flat-state "$bed" \
-    --train "$work/train.npz" --validation "$work/validation.npz" --output "$work/policy.pt"
+    --train "$work/train.npz" --validation "$work/validation.npz" --standardize --output "$work/policy.pt"
 uv run --no-sync python "$bench/joint_goal_policy.py" eval --flat-state "$bed" \
     --archive "$work/eval.npz" --checkpoint "$work/policy.pt" --output "$work/eval.json"
 ```
@@ -34,6 +34,8 @@ For distributed PPO, use the benchmark's `train.yaml.jinja` with a staged `joint
 The stage provides `contact-starts.npz`, the RSL-RL checkpoint `policy.pt`, a source patch against the pinned
 repository revision, and a `SHA256SUMS` manifest for those files. The launcher verifies these inputs on
 each node. With `contact_reset_probability=0.5`, approximately half the episodes still start from a flat bed.
+The warm start folds training-set input scaling into the first layer, and PPO starts with a fixed
+learning rate of 1e-5 to limit early drift in the joint commands.
 Evaluate on the frozen goals with the tool starting from home, including reference replay, holding, and the
 wrong-map control. Report per-pass-count performance and the final surface error.
 
