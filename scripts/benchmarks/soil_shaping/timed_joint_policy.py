@@ -43,16 +43,20 @@ def load(path, device):
     return controller, checkpoint
 
 
-def encode_goal(goal, flat, initial=None, robot=None):
+def encode_goal(goal, flat, initial=None, robot=None, *, two_sided=False):
     """Register the intended cut/fill, optionally conditioned on the observed reset state."""
+    delta = goal - flat
+    if two_sided:
+        north = torch.arange(delta.shape[-2], device=delta.device) >= delta.shape[-2] // 2
+        return torch.cat([map_features(delta * half[None, :, None]) for half in (~north, north)], dim=1)
     if initial is None:
-        return map_features(goal - flat)
+        return map_features(delta)
     sensed_change = initial - flat
     coarse = torch.nn.functional.avg_pool2d(sensed_change[:, None], 4).flatten(1) * 100
     return torch.cat((map_features(goal - flat), map_features(goal - initial), coarse, robot), dim=1)
 
 
-def partition(paths, bed_sha, seen, device, length, reset_aware):
+def partition(paths, bed_sha, seen, device, length, reset_aware, two_sided):
     features, labels = [], []
     for path in paths:
         with np.load(path, allow_pickle=False) as shard:
@@ -95,6 +99,7 @@ def partition(paths, bed_sha, seen, device, length, reset_aware):
                         flat[batch],
                         None if initial is None else initial[batch],
                         None if robot is None else robot[batch],
+                        two_sided=two_sided,
                     )
                 )
             labels.append(q[:, :length])
@@ -108,18 +113,26 @@ def partition(paths, bed_sha, seen, device, length, reset_aware):
 def fit(args):
     if min(args.updates, args.batch, args.rank, args.controls) < 1 or args.learning_rate <= 0:
         raise ValueError("Choose positive controls, rank, updates, batch size, and learning rate.")
+    if args.reset_aware and args.two_sided:
+        raise ValueError("Use one goal encoding per checkpoint.")
     torch.manual_seed(args.seed)
     bed = hashlib.sha256(args.flat.read_bytes()).hexdigest()
     device = torch.device(args.device)
     seen = set()
-    x, y = partition(args.train, bed, seen, device, args.controls, args.reset_aware)
-    vx, vy = partition(args.validation, bed, seen, device, args.controls, args.reset_aware)
+    x, y = partition(args.train, bed, seen, device, args.controls, args.reset_aware, args.two_sided)
+    vx, vy = partition(args.validation, bed, seen, device, args.controls, args.reset_aware, args.two_sided)
     if args.initialize:
         controller, parent = load(args.initialize, device)
-        if (parent["bed_sha"], parent["controls"], parent.get("reset_aware", False)) != (
+        if (
+            parent["bed_sha"],
+            parent["controls"],
+            parent.get("reset_aware", False),
+            parent.get("two_sided", False),
+        ) != (
             bed,
             args.controls,
             args.reset_aware,
+            args.two_sided,
         ):
             raise ValueError("Use the pretrained model's measured bed, control frame count, and observation format.")
         parameters = parent["parameters"]
@@ -183,6 +196,7 @@ def fit(args):
                     update=index,
                     validation_rmse_rad=error,
                     reset_aware=args.reset_aware,
+                    two_sided=args.two_sided,
                 ),
                 args.output,
             )
@@ -204,6 +218,7 @@ if __name__ == "__main__":
     parser.add_argument("--initialize", type=Path, help="Initialize from a checkpoint on the same bed and time grid.")
     parser.add_argument("--learning-rate", type=float, default=0.0008)
     parser.add_argument("--reset-aware", action="store_true")
+    parser.add_argument("--two-sided", action="store_true", help="Encode the two sides of a composed tray goal.")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=87409)
     fit(parser.parse_args())

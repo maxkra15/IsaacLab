@@ -21,7 +21,10 @@ def main():
     parser.add_argument("--flat-state", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--arch", choices=("timed", "ppo", "gru"), default="timed")
+    parser.add_argument("--arch", choices=("timed", "ppo", "gru", "mixture"), default="timed")
+    parser.add_argument(
+        "--both-halves", action="store_true", help="Require success individually on both sides of the bed."
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=9081)
     parser.add_argument("--output", type=Path, required=True)
@@ -42,6 +45,11 @@ def main():
     np.testing.assert_allclose(policy["flat"], reference["flat"], rtol=0, atol=1e-7)
     np.testing.assert_allclose(policy["q0"], reference["q0"], rtol=0, atol=1e-6)
     qualified = reference["success"]
+    if args.both_halves:
+        initial = np.abs(data["target"] - reference["flat"]).reshape(len(qualified), 2, -1).mean(-1)
+        for result in (reference, policy):
+            current = np.abs(data["target"] - result["end"]).reshape(len(qualified), 2, -1).mean(-1)
+            result["success"] &= (initial > 1e-6).all(-1) & (current <= 0.45 * initial).all(-1)
     if not qualified.any():
         raise RuntimeError("None of the recorded references reproduced its target.")
     initial_error = 1000 * np.abs(data["target"] - reference["flat"]).mean((-1, -2))

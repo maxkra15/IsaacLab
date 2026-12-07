@@ -47,7 +47,7 @@ class ResidualRecoveryActor:
 
     def __init__(self, checkpoint, device):
         self.model, metadata = load(checkpoint, device)
-        if metadata.get("reset_aware") or metadata.get("residual_inputs"):
+        if any(metadata.get(key) for key in ("reset_aware", "residual_inputs", "two_sided")):
             raise ValueError("Use the trained goal-only joint checkpoint.")
         self.last_control = int(metadata["controls"]) - 1
 

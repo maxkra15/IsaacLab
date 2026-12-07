@@ -88,11 +88,12 @@ class TimedJoint:
             raise ValueError("Policy and environment must use the same measured bed.")
         self.last_control = checkpoint["controls"] - 1
         self.reset_aware = checkpoint.get("reset_aware", False)
+        self.two_sided = checkpoint.get("two_sided", False)
 
     def reset(self, target, flat):
         self.target = target
         self.flat = flat
-        self.features = None if self.reset_aware else encode_goal(target, flat)
+        self.features = None if self.reset_aware else encode_goal(target, flat, two_sided=self.two_sided)
 
     def __call__(self, obs, tick):
         if self.features is None:
@@ -133,6 +134,10 @@ class RslJoint:
 def load_actor(arch, checkpoint, game, flat_sha):
     if arch == "timed":
         return TimedJoint(checkpoint, game.unwrapped.device, flat_sha)
+    if arch == "mixture":
+        from fit_goal_gate import MixtureJoint
+
+        return MixtureJoint(checkpoint, game.unwrapped.device, flat_sha)
     return RslJoint(game, checkpoint, arch)
 
 
@@ -277,7 +282,7 @@ def main():
     parser.add_argument("--flat-state", type=Path, required=True)
     parser.add_argument("--archives", type=Path, nargs="+", required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--arch", choices=("timed", "ppo", "gru"), default="timed")
+    parser.add_argument("--arch", choices=("timed", "ppo", "gru", "mixture"), default="timed")
     parser.add_argument("--pairs", type=int, default=64)
     parser.add_argument("--seed", type=int, default=9081)
     parser.add_argument("--device", default="cuda:0")

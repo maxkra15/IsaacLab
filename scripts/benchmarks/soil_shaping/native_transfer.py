@@ -13,7 +13,8 @@ from pathlib import Path
 import gymnasium as gym
 import numpy as np
 import torch
-from timed_joint_policy import load, map_features
+from timed_joint_policy import load
+from workspace_policy import map_features
 
 from isaaclab.app import launch_simulation
 
@@ -67,6 +68,8 @@ def rollout(game, commands, present=None):
 def main(args):
     if args.batch < 1 or args.count < 1 or args.offset < 0 or args.count % args.batch:
         raise ValueError("Use a positive batch and a positive multiple of that batch, with a nonnegative offset.")
+    if args.premeasured and args.checkpoint is None:
+        raise ValueError("Scoring premeasured native targets requires a checkpoint.")
     flat_sha = hashlib.sha256(args.flat.read_bytes()).hexdigest()
     with np.load(args.archive, allow_pickle=False) as ref:
         if flat_sha != str(ref["flat_state_sha256"]):
@@ -79,12 +82,15 @@ def main(args):
             raise ValueError("Unsupported demonstration control rate.")
         stride = hz // 15
         reference = torch.from_numpy(ref["joints"][valid, stride - 1 :: stride]).to(args.device)
-        offsets = torch.from_numpy(ref["goal"][valid] - ref["flat"][valid]).to(args.device)
+        stored_flat = torch.from_numpy(ref["flat"][valid]).to(args.device)
+        stored_goal = torch.from_numpy(ref["goal"][valid]).to(args.device)
         case_ids = ref["case_id"][valid]
         draw_seed = int(ref["draw_seed"])
         family = ref["family"][valid] if "family" in ref else np.zeros(len(case_ids), dtype=int)
     policy, metadata = load(args.checkpoint, args.device) if args.checkpoint else (None, None)
-    if metadata is not None and (metadata["bed_sha"] != flat_sha or metadata.get("reset_aware", False)):
+    if metadata is not None and (
+        metadata["bed_sha"] != flat_sha or metadata.get("reset_aware", False) or metadata.get("two_sided", False)
+    ):
         raise ValueError("Native transfer requires a target-only checkpoint fitted on the matching bed snapshot.")
 
     def actor(start, delta):
@@ -105,13 +111,23 @@ def main(args):
         gym.make(task, cfg=cfg) as game,
         torch.no_grad(),
     ):
-        for batch, desired in zip(reference.split(args.batch), offsets.split(args.batch), strict=True):
-            initial, measured, invalid, clear, settled = rollout(game, batch)
+        for batch, flat, goal in zip(
+            reference.split(args.batch), stored_flat.split(args.batch), stored_goal.split(args.batch), strict=True
+        ):
+            desired = goal - flat
+            if args.premeasured:
+                initial, measured = flat, goal
+                qualifies = torch.ones(len(batch), device=args.device, dtype=torch.bool)
+            else:
+                initial, measured, invalid, clear, settled = rollout(game, batch)
+                qualifies = ~invalid & clear & settled
             delta = measured - initial
-            qualifies = ~invalid & clear & settled & (delta.amin((1, 2)) < -0.002) & (delta.amax((1, 2)) > 0.002)
+            qualifies &= (delta.amin((1, 2)) < -0.002) & (delta.amax((1, 2)) > 0.002)
             row = dict(flat=initial, goal=measured, joints=batch, valid=qualifies)
             if policy is not None:
                 for name, request in (("native", delta), ("hf", desired)):
+                    if args.premeasured and name == "hf":
+                        continue
                     ref_start, end, bad, raised, quiet = rollout(game, actor, request)
                     torch.testing.assert_close(ref_start, initial, atol=5e-5, rtol=0)
                     err0 = request.abs().mean((1, 2)).clamp_min(1e-8)
@@ -154,7 +170,7 @@ def main(args):
         control_hz=15,
     )
     if policy is not None:
-        for name in ("native", "hf"):
+        for name in ("native",) if args.premeasured else ("native", "hf"):
             keep = arrays["valid"]
             summary[name] = dict(
                 success=int((arrays[f"{name}_success"] & keep).sum()),
@@ -172,6 +188,7 @@ if __name__ == "__main__":
     p.add_argument("--flat", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--checkpoint", type=Path)
+    p.add_argument("--premeasured", action="store_true", help="Score references already measured in streaming MPM.")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--count", type=int, default=12)

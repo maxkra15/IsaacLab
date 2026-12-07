@@ -59,3 +59,41 @@ uv run --no-sync python "$bench/evaluate_missing_stroke.py" --flat-state "$bed" 
 ```
 
 The benchmark independently replays two disjoint strokes. It restores either stroke alone and returns the arm to the identical home pose. Both resets request the same final surface. The policy completed 54/64 with two registered views and 42/64 with one view. Presenting frozen flat-bed depth yielded 0/64 completions. The two-view controller first contacted the unfinished side in 63/64 trials. This tests the use of an initial depth observation. Replanning from depth during a stroke remains a separate experiment.
+
+## Learn a two-region request
+
+`collect_compound.py` replays two independently drawn references on opposite sides of the same tray and records their final surface as one request. Use distinct source route archives for each split. Train the two-region model with `timed_joint_policy.py --two-sided --controls 246 --updates 24000 --rank 96`. The goal representation includes the geometry on each side. The policy receives the map and the elapsed control index and learns all joint commands within one rollout.
+
+`fit_goal_gate.py` learns to choose between the single-region and two-region joint heads using only the requested surface. It stores both heads and the gate in one checkpoint. Use `all_eval.py --arch mixture --both-halves` on composed goals. The combined checkpoint completed 191/192 familiar single-region requests and both requested regions in 83/128 independent composed cases. Successful replay reached both regions in 128/128. The per-region score requires at least 55% error reduction on each side.
+
+To run a custom request, save the 28 × 32 absolute tray-frame heights in metres as a NumPy `.npy` array. Playback writes the initial and achieved physical maps and their error against the target.
+
+```bash
+uv run --no-sync python "$bench/play_goal.py" target.npy --flat-state "$bed" \
+    --arch mixture --checkpoint "$work/goal-gate.pt" --output "$work/achieved.npz"
+```
+
+## Adapt the policy to streaming MPM
+
+The native solver replays the height-field reference motions and records the actual settled particle surfaces. Use separate route archives for training, validation, and test. The default tabletop configuration uses a 160,000-slot particle window per tray. Split route collections using `--offset` and `--count` for independent GPU workers.
+
+```bash
+uv run --no-sync python "$bench/timed_joint_policy.py" --train "$work/train.npz" \
+    --validation "$work/validation.npz" --flat "$bed" --controls 114 --updates 18000 \
+    --output "$work/hf-base.pt"
+uv run --no-sync python "$bench/native_transfer.py" --archive "$work/train.npz" --flat "$bed" \
+    --count 128 --batch 4 --output "$work/native-train.npz"
+uv run --no-sync python "$bench/native_transfer.py" --archive "$work/validation.npz" --flat "$bed" \
+    --count 64 --batch 4 --output "$work/native-validation.npz"
+uv run --no-sync python "$bench/native_transfer.py" --archive "$work/test.npz" --flat "$bed" \
+    --count 64 --batch 4 --checkpoint "$work/hf-base.pt" --output "$work/native-test.npz"
+uv run --no-sync python "$bench/timed_joint_policy.py" --train "$work/native-train.npz" \
+    --validation "$work/native-validation.npz" --initialize "$work/hf-base.pt" \
+    --flat "$bed" --controls 114 --batch 512 --updates 5000 --learning-rate 0.00008 \
+    --output "$work/native-adapted.pt"
+uv run --no-sync python "$bench/native_transfer.py" --premeasured --archive "$work/native-test.npz" \
+    --flat "$bed" --count 64 --batch 4 --checkpoint "$work/native-adapted.pt" \
+    --output "$work/native-adapted-results.npz"
+```
+
+On the same 64 native measured targets, the height-field initialization completed 26/64 and the policy adapted on 128 streaming MPM demonstrations completed 53/64. Mean final whole-bed height error fell from 0.0746 to 0.0501 mm. Both checks used the same Newton and Warp source revisions. The initial policy ran on L40S workers and the adapted policy ran on an RTX PRO 6000 Blackwell. Both evaluations finished without reported faults.
