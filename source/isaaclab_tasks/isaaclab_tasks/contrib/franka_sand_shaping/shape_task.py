@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from .goals import sample_shape_target
+from .surface_goals import settled_surface_success
 
 
 class SoilShapeTask:
@@ -26,6 +27,7 @@ class SoilShapeTask:
         discount: float,
         training_goals_file: str | None = None,
         require_pass_progress: bool = False,
+        binary_reward: bool = False,
     ):
         if split not in ("train", "heldout"):
             raise ValueError("goal_split must be 'train' or 'heldout'.")
@@ -34,6 +36,7 @@ class SoilShapeTask:
         self.cells = cells
         self.heldout = split == "heldout"
         self.discount = discount
+        self.binary_reward = binary_reward
         # A deterministic scrambled design spans target poses, depth, width and geometry.
         # The held-out geometry families use a fixed design independent of rank and training seed.
         design_seed = 710_213 if self.heldout else int(seed) % (2**31 - 1)
@@ -63,6 +66,7 @@ class SoilShapeTask:
         self.case_ids = torch.zeros_like(self._ids)
         self.family = torch.zeros_like(self._ids)
         self.target = cells.new_zeros((num_envs, *cells.shape[:2]))
+        self._initial_surface = torch.zeros_like(self.target) if binary_reward else None
         # Allocate before graph capture. One-pass workloads skip both the buffers and the per-step region reduction.
         if require_pass_progress or self._first_pass is not None:
             self._pass_weights = cells.new_zeros((num_envs, 2, *cells.shape[:2]))
@@ -112,6 +116,8 @@ class SoilShapeTask:
     def reset_target(self, ids, initial, target):
         """Start a new episode's return at zero relative to the remaining physical deformation."""
         self.target[ids] = target
+        if self._initial_surface is not None:
+            self._initial_surface[ids] = initial
         self.initial_error_mm[ids] = 1000.0 * (target - initial).abs().mean((-1, -2))
         self.error_mm[ids] = self.initial_error_mm[ids]
         self.progress[ids] = 0.0
@@ -186,16 +192,21 @@ class SoilShapeTask:
         self.invalid.copy_(invalid | ~finite)
         valid = ~self.invalid
         persistent = valid & clear & settled
-        success = persistent & (self.progress >= 0.55)
+        if self._initial_surface is None:
+            success = persistent & (self.progress >= 0.55)
+        else:
+            success = persistent & settled_surface_success(self._initial_surface, self.target, surface)
         if self._pass_weights is not None:
             remaining = (absolute_error[:, None] * self._pass_weights).sum((-2, -1))
             success &= self._pass_resolved & (remaining <= 0.45).all(dim=1)
-        # Map negative progress monotonically into (-1, 0). Severe damage must
-        # still earn credit for a genuine recovery rather than saturating.
-        potential = self.progress / (1.0 + (-self.progress).clamp_min(0.0))
-        terminal_score = torch.where(valid & (~timeout | persistent), potential, -1.0)
-        reward = self.discount * terminal_score - self._potential
-        self._potential.copy_(terminal_score)
+        if self.binary_reward:
+            reward = success.to(self.progress.dtype)
+        else:
+            # Severe damage can still earn credit for a genuine recovery.
+            potential = self.progress / (1.0 + (-self.progress).clamp_min(0.0))
+            terminal_score = torch.where(valid & (~timeout | persistent), potential, -1.0)
+            reward = self.discount * terminal_score - self._potential
+            self._potential.copy_(terminal_score)
         done = success | self.invalid | timeout
         endpoint = torch.stack(
             (done, success, self.invalid, self.initial_error_mm * done, self.error_mm * done, self.progress * done)

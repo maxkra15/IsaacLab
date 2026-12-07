@@ -1,5 +1,44 @@
 # Goal-conditioned soil shaping
 
+## Binary cut-and-fill goals with measured starts
+
+The height-field experiment uses one SAC actor with live surface height, signed target error, and robot
+state. The actor commands increments of all seven joint targets at 15 Hz. Goal-independent exploration
+creates the reset bank and reference outcomes. Each bank row contains a measured robot and soil state
+paired with a settled outcome that was reached from that state. The collector saves observations and
+actions for reproducibility and optional off-policy replay.
+
+Training uses a binary episode reward. Completion requires 55% reduction in whole-tray height error and
+in both the requested cut and fill regions, with the tool clear and soil settled. Hindsight replay assigns
+a nontrivial settled surface to transitions that actually produced it. AlphaNIST-style Beta sampling
+adjusts the selection probability of each measured start and goal using its recent true episode outcomes.
+The sampler retains a positive probability for every entry. The requested goal is fixed for the episode.
+
+```bash
+bench=scripts/benchmarks/soil_shaping
+work=logs/soil-hindsight
+bed=/path/to/flat.npz
+mkdir -p "$work"
+uv run --no-sync python "$bench/collect_hindsight.py" --flat-state "$bed" \
+    --split train --count 4096 --output "$work/train.npz" --contact-output "$work/train-bank.npz"
+uv run --no-sync python "$bench/collect_hindsight.py" --flat-state "$bed" \
+    --split eval --count 128 --output "$work/eval.npz" --contact-output "$work/eval-bank.npz"
+uv run --no-sync python "$bench/train_hindsight.py" --flat-state "$bed" \
+    --reset-bank "$work/train-bank.npz" --experience-archive "$work/train.npz" --output "$work/policy"
+uv run --no-sync python "$bench/evaluate_hindsight.py" --flat-state "$bed" \
+    --archive "$work/eval.npz" --reset-bank "$work/eval-bank.npz" \
+    --checkpoint "$work/policy/model_200.pt" --output "$work/paired-eval.json"
+```
+
+The frozen paired evaluator starts from the same measured near-bed state for both requests. It compares
+measured reference replay, holding, and the policy receiving the correct or alternative map. This
+tests whether changing the requested soil surface changes the actor's behavior.
+
+For a specified height profile, `balanced_surface_target` limits cuts at the tray floor and allocates
+the removed volume proportionally across explicit receiver cells on the equal-area grid. The balance
+sets a material budget. Tool reach, flow, and slope stability still determine whether a profile is attainable.
+The training bank uses settled surfaces measured from physical replay.
+
 ## Train one policy on randomized height maps
 
 One actor reads the current 28 × 32 surface, the difference from the desired surface, and the Franka state

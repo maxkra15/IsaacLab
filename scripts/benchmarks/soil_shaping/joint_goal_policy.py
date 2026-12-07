@@ -218,7 +218,7 @@ def rollout(game, goal, *, actor=None, command_path=None, wrong_goal=None):
     game.reset()
     ordered = torch.arange(env.num_envs, device=env.device)
     flat = env.surface.clone()
-    held = env._joint_target.clone()
+    held = env._joint_target.clone() if env.cfg.absolute_joint_positions else torch.zeros_like(env._joint_target)
     env.shape_task.reset_target(ordered, flat, goal)
     offset = None if wrong_goal is None else (wrong_goal - goal).flatten(1) / 0.02
     obs = env._get_observations()

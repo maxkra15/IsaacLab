@@ -13,6 +13,8 @@ import warp as wp
 from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg
 
 from isaaclab.envs import DirectRLEnv
+from isaaclab.envs.reset import ResetStateSampler, ResetStateSamplerCfg
+from isaaclab.envs.reset.sampling_scores_cfg import BetaSamplingScoreCfg
 from isaaclab.utils import configclass, replace
 
 from .goals import heightmap_cell_centers
@@ -61,6 +63,10 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     compute_final_obs = True
     contact_reset_file: str | None = None
     """Optional bank of measured contact starts and their goals, with optional separate flat-start goals."""
+    contact_reset_sgs: bool = False
+    """Adapt bank selection to recent binary success on each physical start and its matching goal."""
+    binary_shape_reward: bool = False
+    """Award one terminal reward for a sufficiently accurate, settled cut and deposit."""
     flat_state_file: str | None = None
     """Use the measured MPM flat surface and arm reset when a matched snapshot is available."""
 
@@ -154,8 +160,13 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             discount=self.cfg.shaping_discount,
             training_goals_file=self.cfg.training_goals_file,
             require_pass_progress=self.cfg.require_pass_progress,
+            binary_reward=self.cfg.binary_shape_reward,
         )
         self._contact_bank = None
+        self._contact_sampler = None
+        self._auto_reset = False
+        if self.cfg.contact_reset_sgs and self.cfg.contact_reset_file is None:
+            raise ValueError("Success-guided sampling requires a measured contact reset bank.")
         if self.cfg.contact_reset_file is not None:
             if self.cfg.require_pass_progress or self.cfg.training_goals_file:
                 raise ValueError("The contact bank supplies complete paired goals for both flat and contact starts.")
@@ -169,6 +180,15 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             sampler = torch.quasirandom.SobolEngine(2, scramble=True, seed=self.cfg.seed or 0)
             self._contact_draws = sampler.draw_base2(15).to(self.device)
             self._contact_draw_index = torch.arange(self.num_envs, device=self.device)
+            if self.cfg.contact_reset_sgs:
+                # The normalized Beta score is 2*sqrt(p*(1-p)) when kappa=1.
+                score = BetaSamplingScoreCfg(target=0.5, kappa=1.0, weight=0.5)
+                config = ResetStateSamplerCfg(scores=[score], seed=self.cfg.seed or 0)
+                self._contact_sampler = ResetStateSampler(
+                    config, self.num_envs, len(self._contact_bank["height"]), self.device
+                )
+            if "reset_kind" in self._contact_bank:
+                self._reset_kind = torch.zeros(self.num_envs, dtype=torch.uint8, device=self.device)
         self._previous_surface = self.surface.clone()
         self._map_tip = self.tool_pose_e.clone()
         self._map_graph = None
@@ -222,6 +242,11 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
                 if not n or array.shape != (n, *tail) or array.dtype != np.float32 or not np.isfinite(array).all():
                     raise ValueError(f"Invalid physical contact bank array: {name}.")
                 bank[name] = torch.as_tensor(array, device=self.device)
+            if "reset_kind" in data:
+                kind = data["reset_kind"]
+                if kind.shape != (n,) or kind.dtype != np.uint8 or (kind > 1).any():
+                    raise ValueError("Expected uint8 reset kinds (0 for near-bed, 1 for in-contact).")
+                bank["reset_kind"] = torch.as_tensor(kind, device=self.device)
             if "flat_targets" in data:
                 flat_targets = data["flat_targets"]
                 if (
@@ -234,8 +259,17 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
                 ):
                     raise ValueError("Expected nonempty, finite flat-start targets on the same height grid.")
                 bank["flat_targets"] = torch.as_tensor(flat_targets, device=self.device)
-        if (bank["reaction"][:, 2] <= 0).any() or (bank["height"] < 0).any():
-            raise ValueError("Every bank row must contain physical soil contact and nonnegative column heights.")
+        requires_contact = bank["reset_kind"] == 1 if "reset_kind" in bank else True
+        if ((bank["reaction"][:, 2] <= 0) & requires_contact).any() or (bank["height"] < 0).any():
+            raise ValueError("Contact rows require positive soil reaction and all column heights must be nonnegative.")
+        if "reset_kind" in bank:
+            # Equal-area averages preserve volume between the simulation and observation grids.
+            average_height = bank["height"].double().mean((-1, -2)) + self._bed_floor_z
+            average_target = bank["target"].double().mean((-1, -2))
+            if (bank["target"] < self._bed_floor_z).any() or not torch.allclose(
+                average_height, average_target, rtol=0.0, atol=1.0e-6
+            ):
+                raise ValueError("Measured targets must stay above the floor and conserve the height-field volume.")
         return bank
 
     def _advance_soil(self):
@@ -276,8 +310,12 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
         timeout = self.episode_length_buf >= self.max_episode_length
         reward, success = self.shape_task.advance(self.surface, clear, settled, invalid, timeout)
         metrics = self.shape_task.metrics(success, self.shape_task.invalid)
+        if self.cfg.binary_shape_reward:
+            metrics["shape_clear_settled"] = clear & settled
         if self._contact_bank is not None:
             metrics["shape_contact_start"] = self.contact_start.clone()
+            if "reset_kind" in self._contact_bank:
+                metrics["shape_reset_kind"] = self._reset_kind.clone()
         return reward, success | self.shape_task.invalid, timeout, metrics
 
     def _get_dones(self):
@@ -298,6 +336,13 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
     def _get_rewards(self):
         return self._shape_reward
 
+    def _reset_envs_from_buffer(self):
+        self._auto_reset = True
+        try:
+            return super()._reset_envs_from_buffer()
+        finally:
+            self._auto_reset = False
+
     def _reset_idx(self, env_ids):
         super()._reset_idx(env_ids)
         ids = torch.as_tensor(env_ids, dtype=torch.int32, device=self.device)
@@ -315,9 +360,19 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
         if bank is not None:
             draws = self._contact_draws[self._contact_draw_index[ids] % len(self._contact_draws)]
             self._contact_draw_index[ids] += self.num_envs
-            rows = (draws[:, 0] * len(bank["height"])).long()
+            if self._contact_sampler is None:
+                rows = (draws[:, 0] * len(bank["height"])).long()
+            else:
+                assigned = self._contact_sampler.reset(
+                    env_ids=ids,
+                    success=self.extras["shape_success"] if self._auto_reset else None,
+                    valid=self.contact_start,
+                )
+                rows = assigned.torch[ids]
             contact = draws[:, 1] < self.cfg.reset_bank_probability
             self.contact_start[ids] = contact
+            if "reset_kind" in bank:
+                self._reset_kind[ids] = torch.where(contact, bank["reset_kind"][rows] + 1, 0)
             q = torch.where(contact[:, None], bank["joint_position"][rows], q)
             v = torch.where(contact[:, None], bank["joint_velocity"][rows], v)
             self._joint_target[ids] = torch.where(contact[:, None], bank["joint_target"][rows], self._joint_target[ids])
