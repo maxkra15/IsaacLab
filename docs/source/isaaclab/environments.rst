@@ -115,6 +115,25 @@ uses a scripted controller. Each scene also offers Manual end-effector control.
    :title: Explore manipulation
    :physics: rigid
 
+
+Franka Soil Manipulation
+------------------------
+
+``IsaacContrib-Franka-Soil-Manipulation`` uses Newton with a conservative soil height field. The
+policy reads the tray surface, requested cut, and robot state, then issues seven bounded joint
+increments at 15 Hz. An episode succeeds when the requested cut is within tolerance and the tool
+is clear of the settled surface. The default PPO setup samples procedural targets and can start
+training without a saved reset bank.
+
+.. code-block:: bash
+
+   uv run --extra rsl-rl isaaclab train --task IsaacContrib-Franka-Soil-Manipulation --num_envs 32
+
+Recorded starts can be supplied with ``env.contact_reset_file`` and their matching
+``env.flat_state_file``, then sampled adaptively with ``env.contact_reset_sgs=true``. Select the alternative SAC runner with
+``--agent rsl_rl_sac_cfg_entry_point``. The legacy SandShape and SandStroke IDs retain their
+existing configurations and checkpoint interfaces.
+
 Benchmarks
 ----------
 

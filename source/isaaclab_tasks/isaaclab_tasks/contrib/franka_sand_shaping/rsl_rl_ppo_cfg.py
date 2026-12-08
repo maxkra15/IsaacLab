@@ -87,6 +87,28 @@ class SoilJointPPO(PPO):
         return losses, stats
 
 
+@configclass
+class FrankaSoilManipulationPPORunnerCfg(FrankaSandShapePPORunnerCfg):
+    """Train bounded joint increments on procedural height-field cuts."""
+
+    num_steps_per_env = 64
+    experiment_name = "franka_soil_manipulation"
+    clip_actions = None
+    actor = replace(
+        FrankaSandShapePPORunnerCfg().actor,
+        distribution_cfg=RslRlMLPModelCfg.SquashedGaussianDistributionCfg(
+            init_std=0.2, std_range=(0.03, 0.5), action_range=(-1.0, 1.0)
+        ),
+    )
+    algorithm = replace(
+        FrankaSandShapePPORunnerCfg().algorithm,
+        class_name=f"{__package__}.rsl_rl_ppo_cfg:SoilJointPPO",
+        gamma=0.99,
+        # RSL-RL reports the entropy of the Gaussian before squashing.
+        entropy_coef=0.0,
+    )
+
+
 class SoilJointRunner(OnPolicyRunner):
     """Initialize absolute joint means at the reset pose and check MPM faults at rollout boundaries."""
 

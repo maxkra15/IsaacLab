@@ -75,6 +75,18 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     """Use the measured MPM flat surface and arm reset when a matched snapshot is available."""
 
 
+@configclass
+class FrankaSoilManipulationEnvCfg(FrankaHeightFieldEnvCfg):
+    """Excavate goal-conditioned cuts using a direct, 15 Hz joint controller."""
+
+    decimation = 8
+    episode_length_s = 64.0 / 15.0
+    observation_space = SoilShapeTask.observation_size((28, 32), cut_only=True)
+    binary_shape_reward = True
+    cut_only_shape = True
+    reset_bank_probability = 1.0
+
+
 @wp.kernel
 def _read_tcp(
     body_q: wp.array[wp.transform],

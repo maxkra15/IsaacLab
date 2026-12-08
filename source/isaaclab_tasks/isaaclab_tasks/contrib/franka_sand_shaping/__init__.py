@@ -29,6 +29,19 @@ gym.register(
 )
 
 
+gym.register(
+    id="IsaacContrib-Franka-Soil-Manipulation",
+    entry_point=f"{__name__}.height_field_env:FrankaHeightFieldEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.height_field_env:FrankaSoilManipulationEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.rsl_rl_ppo_cfg:FrankaSoilManipulationPPORunnerCfg",
+        "rsl_rl_sac_cfg_entry_point": f"{__name__}.shape_agent:FrankaSoilShapeSACCfg",
+        "default_agent": "rsl_rl",
+    },
+)
+
+
 for model, env_entry, cfg_entry in (
     ("MPM", ".streaming.shape:make_env", ".streaming.shape:FrankaStreamShapeEnvCfg"),
     ("HeightField", ".height_field_env:FrankaHeightFieldEnv", ".height_field_env:FrankaHeightFieldEnvCfg"),
