@@ -41,7 +41,6 @@ def validate_batches(game, actions, source_rows, prefix, batch_size):
     do_lift = variant == 2
     zero = torch.zeros_like(env._joint_target)
     bank_size = len(prefix)
-    length = HORIZON - int(prefix.min())
     successes, invalids, success_ticks = [], [], []
     for start in range(0, bank_size, batch_size):
         size = min(batch_size, bank_size - start)
@@ -60,7 +59,7 @@ def validate_batches(game, actions, source_rows, prefix, batch_size):
         succeeded = torch.zeros_like(finished)
         bad = torch.zeros_like(finished)
         tick = torch.full_like(variant, -1)
-        for timestep in range(length):
+        for timestep in range(env.max_episode_length):
             rollout_tick = phase + timestep
             expert_action = actions[row_actions, rollout_tick.clamp_max(HORIZON - 1)]
             expert_action = torch.where((rollout_tick < HORIZON)[:, None], expert_action, zero)
@@ -74,7 +73,7 @@ def validate_batches(game, actions, source_rows, prefix, batch_size):
                 lift_action = zero
             candidate = torch.where(do_replay[:, None], expert_action, torch.where(do_lift[:, None], lift_action, zero))
             _, reward, done, timeout, info = game.step(torch.where(finished[:, None], zero, candidate))
-            new_success = ~finished & info["shape_success"] & ~timeout & (reward > 0)
+            new_success = ~finished & info["shape_success"] & (reward > 0)
             tick = torch.where(new_success, timestep + 1, tick)
             succeeded |= new_success
             bad |= ~finished & info["shape_invalid"]
@@ -140,7 +139,6 @@ def main():
     cfg.contact_reset_file = str(args.candidate.resolve())
     cfg.contact_reset_sgs = False
     cfg.compute_final_obs = False
-    cfg.episode_length_s = (HORIZON + 2) / CONTROL_HZ
     with (
         launch_simulation(cfg, {"headless": True, "visualizer": "none"}),
         gym.make(TASK, cfg=cfg) as game,
@@ -178,7 +176,9 @@ def main():
         selected = qualified
     rows = np.concatenate(selected)
     with np.load(args.candidate, allow_pickle=False) as bank:
-        payload = {key: bank[key] if key in METADATA else bank[key][rows] for key in bank.files}
+        payload = {
+            key: bank[key] if key in METADATA else bank[key][rows] for key in bank.files if key != "flat_targets"
+        }
         payload["expert_success_tick"] = tick[0, rows]
         payload["flat_targets"] = payload["target"][payload["reset_stage"] == 0]
     temporary = args.output.with_suffix(".tmp")
