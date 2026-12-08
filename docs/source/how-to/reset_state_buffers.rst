@@ -364,6 +364,12 @@ of each accepted row.
 The demo reset uses success-guided sampling, with a 35% chance of using the table reset. Play mode
 uses table starts for evaluation.
 
+Add ``env.record_visited_resets=true`` to enable online reset sampling. Each environment starts
+with 32 states drawn from the demo bank and allocates 32 slots for native ``RecordVisited`` to
+fill with in-progress states. The same sampler draws from both sources, and the table reset
+probability stays at 35%. The training log reports how many states were recorded and how many
+resets used recorded states, demo states, or table starts.
+
 For another task, map recording paths to its reset outputs with ``scripts/tools/collect_demo_reset_states.py``.
 For example, use ``--field joint_pos=states/articulation/robot/joint_position``. Complete the task's
 controller state and check candidates in its simulator, as the Franka collector does.

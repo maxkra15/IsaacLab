@@ -141,6 +141,22 @@ def released_stack(positions: torch.Tensor, finger_pos: torch.Tensor) -> torch.T
     return _full_stack(_stack_pairs(positions)) & (finger_pos > 0.023).all(dim=1)
 
 
+def _recordable_position(cube_1, cube_2, cube_3, origins, episode_length, max_steps):
+    positions = torch.stack([cube.data.root_pos_w.torch for cube in (cube_1, cube_2, cube_3)], dim=1)
+    lifted = (positions[..., 2] - origins[:, None, 2]).amax(dim=1) > CUBE_SIZE
+    in_progress = (episode_length > 3) & (episode_length < max_steps)
+    return (lifted & in_progress & ~_full_stack(_stack_pairs(positions))).float()
+
+
+def visited_reset_gate(max_steps: int) -> mdp2.Quantity:
+    """Select lifted, unfinished states between the first few steps and the episode time-out."""
+    return mdp2.Quantity(
+        mdp2.Term(torch=_recordable_position),
+        inputs={**_CUBE_INPUTS, "origins": SCENE.env_origins, "episode_length": mdp2.episode_length},
+        params={"max_steps": max_steps},
+    )
+
+
 def _policy(robot, cube_1, cube_2, cube_3, origins, previous_action, cache):
     robot_data = robot.data
     arm_ids, finger_ids, hand_id = (cache[name] for name in ("arm_ids", "finger_ids", "hand_id"))
