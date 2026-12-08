@@ -18,6 +18,7 @@ from collect_single_pass import CONTROL_HZ, TASK, command_joints
 from isaaclab.app import launch_simulation
 from isaaclab.utils.math import quat_from_angle_axis, quat_mul, skew_symmetric_matrix
 
+from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import cut_goal_statistics, surface_cut_mask
 from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
 
 APPROACH, LOWER, EXPLORE, LIFT, SETTLE = 24, 12, 28, 12, 8
@@ -50,7 +51,7 @@ def snapshot(env):
     }
 
 
-def collect(game, draws, noise, stride, record_bank):
+def collect(game, draws, noise, stride, record_bank, stage_checkpoints=0):
     """Advance independent exploratory controls and measure the resulting target."""
     env = game.unwrapped
     game.reset()
@@ -116,7 +117,7 @@ def collect(game, draws, noise, stride, record_bank):
         delta = (inverse @ twist[..., None]).squeeze(-1) + perturbation
         step(env._joint_target + delta.clamp(-0.065, 0.065))
         contact_seen.logical_or_(env.soil.reaction[:, 2] > CONTACT_FORCE)
-        if (frame + 1) % 3 == 0 or (record_bank and frame >= EXPLORE - 5):
+        if stage_checkpoints or (frame + 1) % 3 == 0 or (record_bank and frame >= EXPLORE - 5):
             contacts.append(snapshot(env) if record_bank else env.soil.reaction[:, 2].clone())
             contact_surfaces.append(env.surface.clone())
             contact_ticks.append(len(commands))
@@ -149,7 +150,9 @@ def collect(game, draws, noise, stride, record_bank):
         & (remaining_fraction <= 1.35)
     )
     ticks = ids.new_tensor(contact_ticks)
-    middle = eligible & ((ticks - APPROACH - LOWER) % 3 == 0)
+    middle = eligible
+    if not stage_checkpoints:
+        middle = middle & ((ticks - APPROACH - LOWER) % 3 == 0)
     valid = (
         ~terminated
         & near_ok
@@ -177,7 +180,22 @@ def collect(game, draws, noise, stride, record_bank):
         "moved_cells": moved_cells,
     }
     bank = {}
-    if record_bank:
+    if stage_checkpoints:
+        bank = staged_resets(
+            flat,
+            target,
+            near,
+            near_surface,
+            before_lift,
+            end,
+            contacts,
+            intermediate,
+            ticks,
+            valid,
+            cell_area,
+            stage_checkpoints,
+        )
+    elif record_bank:
         # Keep an approach and a mid-stroke state, then add a later contact
         # when the remaining exploration advanced the goal before any lift.
         lane = valid.nonzero().flatten()
@@ -225,6 +243,72 @@ def collect(game, draws, noise, stride, record_bank):
     return routes, bank
 
 
+def staged_resets(
+    flat,
+    target,
+    near,
+    near_surface,
+    before_lift,
+    end,
+    contacts,
+    intermediate,
+    ticks,
+    valid,
+    cell_area,
+    checkpoints,
+):
+    """Select reset phases by the fraction of the original requested cut volume still in error."""
+    cut_mask = surface_cut_mask(flat, target)
+    requested = ((flat - target) * cut_mask).sum((1, 2)).clamp_min(1.0e-8)
+    residual = ((target[:, None] - intermediate).abs() * cut_mask[:, None]).sum((2, 3)) / requested[:, None]
+    contact_force = torch.stack([item["reaction"][:, 2] for item in contacts], dim=1)
+    ids = torch.arange(len(flat), device=flat.device)
+    _, endpoint_ok = cut_goal_statistics(flat, target, target, cut_mask)
+    _, near_done = cut_goal_statistics(flat, target, near_surface, cut_mask)
+    valid = valid & endpoint_ok & ~near_done
+    lane = valid.nonzero().flatten()
+    approach = torch.stack((lane, torch.full_like(lane, -1), torch.zeros_like(lane)), 1)
+    candidate_parts = [approach]
+    contact_poses = torch.stack([row["previous_pose"] for row in contacts], dim=1)
+    travel = (end[:, None, :2] - contact_poses[..., :2]).norm(dim=2)
+    approach_residual = ((target - near_surface).abs() * cut_mask).sum((1, 2)) / requested
+    pre_lift_residual = ((target - before_lift).abs() * cut_mask).sum((1, 2)) / requested
+    eligible = (
+        valid[:, None]
+        & (contact_force > CONTACT_FORCE)
+        & (travel >= 0.007)
+        & (pre_lift_residual[:, None] <= residual - 0.12)
+        & (residual <= approach_residual[:, None] - 0.025)
+    )
+    # The success threshold is 0.45 of the original requested cut volume.
+    for stage, lower, upper in ((1, 0.84, 1.04), (2, 0.67, 0.84), (3, 0.455, 0.67)):
+        bins = (residual >= lower) & (residual < upper) & eligible
+        error = (residual - (lower + upper) / 2).abs().masked_fill(~bins, torch.inf)
+        for frame in error.argsort(1)[:, :checkpoints].T:
+            selected = (bins[ids, frame]).nonzero().flatten()
+            candidate_parts.append(torch.stack((selected, frame[selected], torch.full_like(selected, stage)), 1))
+    selected = torch.cat(candidate_parts)
+    source_lanes, frames, stages = selected.T
+    contact_lanes, contact_frames = source_lanes[len(lane) :], frames[len(lane) :]
+    bank = {
+        key: torch.cat((value[lane], torch.stack([row[key] for row in contacts], dim=1)[contact_lanes, contact_frames]))
+        for key, value in near.items()
+    }
+    bank.update(
+        target=target[source_lanes],
+        goal_initial_surface=flat[source_lanes],
+        current_surface=torch.cat((near_surface[lane], intermediate[contact_lanes, contact_frames])),
+        soil_volume_m3=bank["height"].sum((1, 2)) * (cell_area / 4.0),
+        near_completion=stages == 3,
+        reset_kind=(stages != 0).to(torch.uint8),
+        reset_stage=stages.to(torch.uint8),
+        lane=source_lanes,
+        control=torch.cat((torch.full_like(lane, APPROACH + LOWER), ticks[contact_frames])),
+        remaining_fraction=torch.cat((approach_residual[lane], residual[contact_lanes, contact_frames])),
+    )
+    return bank
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flat-state", type=Path, required=True)
@@ -236,20 +320,37 @@ def main():
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--observation-stride", type=int, default=1)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument(
+        "--stage-checkpoints",
+        type=int,
+        default=0,
+        help="Enable staged excavation resets and keep up to this many contact waypoints per trajectory and stage.",
+    )
     args = parser.parse_args()
     if min(args.count, args.batch, args.observation_stride) < 1 or args.offset < 0:
         parser.error("Count, batch and stride must be positive and offset must be nonnegative.")
     if args.contact_output is not None and args.contact_output == args.output:
         parser.error("Contact resets require a separate output.")
 
+    if args.stage_checkpoints < 0 or (args.stage_checkpoints and args.contact_output is None):
+        parser.error("Staged waypoints require a nonnegative count and an explicit --contact-output.")
+    if args.stage_checkpoints and args.split != "train" and (args.offset % 2 or args.count % 2):
+        parser.error("Paired staged draws require an even offset and count.")
     seed = {"train": 416_363, "validation": 957_287, "eval": 661_693}[args.split]
-    generator = torch.Generator().manual_seed(seed)
-    design = torch.rand((args.count + args.offset, 37), generator=generator)
+    if args.stage_checkpoints:
+        generator = torch.quasirandom.SobolEngine(37, scramble=True, seed=seed)
+        if args.offset:
+            generator.fast_forward(args.offset)
+        design = generator.draw(args.count)
+    else:
+        generator = torch.Generator().manual_seed(seed)
+        design = torch.rand((args.count + args.offset, 37), generator=generator)
     if args.split != "train":
         # Matched pairs share physical approach and start. Their interaction
         # and the resulting target surfaces are independently sampled.
         design[1::2, :4] = design[0 : 2 * len(design[1::2]) : 2, :4].clone()
-    design = design[args.offset :]
+    if not args.stage_checkpoints:
+        design = design[args.offset :]
     draws = design[:, :9]
     noise = (design[:, 9:].reshape(-1, 4, 7) - 0.5) * 0.010
     batch = min(args.batch, args.count)
@@ -257,6 +358,8 @@ def main():
     cfg.flat_state_file = str(args.flat_state.resolve())
     cfg.absolute_joint_positions = True
     cfg.observe_episode_time = False
+    if args.stage_checkpoints:
+        cfg.compute_final_obs = False
     cfg.decimation = round(1 / (CONTROL_HZ * cfg.sim.dt))
     cfg.episode_length_s = (HORIZON + 2) / CONTROL_HZ
     cfg.seed = seed
@@ -281,6 +384,7 @@ def main():
                 noise[indices].to(env.device),
                 args.observation_stride,
                 args.contact_output is not None,
+                args.stage_checkpoints,
             )
             routes["case_id"] = (args.offset + indices).to(env.device)
             if args.split != "train":
@@ -294,7 +398,11 @@ def main():
                 bank["draw_seed"] = torch.full_like(lane, seed)
                 for key, value in bank.items():
                     bank_arrays.setdefault(key, []).append(value[lane < size].cpu().numpy())
-            print(f"Measured {start + size}/{args.count}, qualified {int(keep.sum())}/{size}", flush=True)
+            stages = ""
+            if args.stage_checkpoints and bank:
+                totals = np.bincount(bank["reset_stage"][lane < size].cpu().numpy(), minlength=4)
+                stages = f", stages {totals}"
+            print(f"Measured {start + size}/{args.count}, qualified {int(keep.sum())}/{size}{stages}", flush=True)
 
     routes = {key: np.concatenate(parts) for key, parts in route_arrays.items()}
     if not len(routes["goal"]):
