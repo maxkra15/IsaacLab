@@ -21,8 +21,6 @@ from isaaclab_tasks.contrib.stack.stack_env_cfg import ObjectTableSceneCfg, appl
 from isaaclab_assets.robots.franka import FRANKA_PANDA_MENAGERIE_CFG
 
 CUBE_HEIGHT = 0.04
-# This is the asset release recorded in the validated bank's physical replay report.
-_ASSET_ROOT = "https://omniverse-content-staging.s3-us-west-2.amazonaws.com/Assets/Isaac/6.1/Isaac"
 
 
 def make_scene(num_envs: int, device: str) -> tuple[sim_utils.SimulationCfg, ObjectTableSceneCfg, int]:
@@ -34,8 +32,6 @@ def make_scene(num_envs: int, device: str) -> tuple[sim_utils.SimulationCfg, Obj
         prim_path="{ENV_REGEX_NS}/Robot",
         init_state=ArticulationCfg.InitialStateCfg(joint_pos=_FRANKA_STACK_IK_REL_INIT_JOINT_POS),
     )
-    # The validated reset bank uses this versioned Menagerie assembly.
-    scene.robot.spawn.usd_path = f"{_ASSET_ROOT}/IsaacLab/Robots/FrankaEmika/franka_panda.usda"
     scene.robot.spawn.rigid_props = PhysxRigidBodyCfg(disable_gravity=False, max_depenetration_velocity=5.0)
     scene.robot.actuators = {
         "panda_arm": ImplicitActuatorCfg(
@@ -57,9 +53,8 @@ def make_scene(num_envs: int, device: str) -> tuple[sim_utils.SimulationCfg, Obj
     }
     apply_default_semantics(scene)
 
-    # The invisible cuboid gives the historical tabletop its collision height at world z=0.
-    scene.table.spawn.usd_path = f"{_ASSET_ROOT}/Props/Mounts/SeattleLabTable/table_instanceable.usd"
     scene.table.spawn.rigid_props = [UsdPhysicsRigidBodyCfg(kinematic_enabled=True)]
+    scene.table.spawn.visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(1.0, 1.0, 1.0))
     collision = [UsdPhysicsCollisionCfg(collision_enabled=True), PhysxCollisionCfg(contact_offset=0.0, rest_offset=0.0)]
     material = NewtonMaterialPropertiesCfg(
         static_friction=1.0,
@@ -70,6 +65,7 @@ def make_scene(num_envs: int, device: str) -> tuple[sim_utils.SimulationCfg, Obj
         contact_stiffness=1.0e4,
         contact_damping=200.0,
     )
+    # Preserve the tabletop contact height at world z=0.
     scene.table_contact_surface = AssetBaseCfg(
         prim_path="{ENV_REGEX_NS}/TableContactSurface",
         init_state=AssetBaseCfg.InitialStateCfg(pos=(0.3439, 0.0, -0.02)),
