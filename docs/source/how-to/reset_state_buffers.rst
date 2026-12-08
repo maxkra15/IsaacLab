@@ -337,6 +337,27 @@ saves its reset states:
 Reset states per world or per group fit only runs with the same number of worlds and object
 assignment; shared reset states fit any.
 
+Train Franka stacking with a demonstration bank
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``Isaac-Stack-Cube-Franka-MDP2`` starts from randomized table states by default. To build a
+demonstration bank, sample frames before, during, and after each placement from rollouts of the
+same robot and scene. Replay candidate frames in simulation and keep finite, nonterminal starts
+with valid contacts. Match the task's ``RESET_OUTPUTS`` keys. Each row contains the robot joint
+positions, velocities, and position targets, the previous policy action, and each cube's
+center-of-mass velocity and root-link pose relative to the environment origin.
+
+Save the named tensors as a shared bank with ``torch.save({"states": states, "groups": None}, "demo.pt")``,
+where every tensor's first dimension indexes the same frames. Then run:
+
+.. code-block:: bash
+
+   uv run isaaclab train --rl_library rsl_rl --task Isaac-Stack-Cube-Franka-MDP2 \
+       env.demo_reset_states=demo.pt
+
+The demo reset uses success-guided sampling, with a 35% chance of using the table reset. Play mode
+uses table starts for evaluation.
+
 Migrating existing reset configurations
 ---------------------------------------
 
