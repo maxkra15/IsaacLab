@@ -21,6 +21,8 @@ ARM_JOINT_NAMES = tuple(f"panda_joint{i}" for i in range(1, 8))
 FINGER_JOINT_NAMES = ("panda_finger_joint1", "panda_finger_joint2")
 JOINT_NAMES = (*ARM_JOINT_NAMES, *FINGER_JOINT_NAMES)
 CUBE_SIZE = 0.04
+TOOL_OFFSET = (0.0, 0.0, 0.1034)
+GRIPPER_OPEN_POSITION = 0.04
 
 _CUBE_INPUTS = {name: mdp2.Entity(name) for name in CUBES}
 _ARM_INPUT = {"robot": ROBOT}
@@ -53,12 +55,18 @@ def _init_robot(ctx, **_params):
     ctx.cache.update(arm_ids=arm_ids, finger_ids=finger_ids)
 
 
+def arm_target_limits(limits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Intersect the arm's soft joint limits with the stacking controller's workspace."""
+    lower = torch.maximum(limits[..., 0] + 0.02, limits.new_tensor(_ARM_LOWER))
+    upper = torch.minimum(limits[..., 1] - 0.02, limits.new_tensor(_ARM_UPPER))
+    return lower, upper
+
+
 def initialize_actions(state: mdp2.MDPState, robot) -> None:
     """Allocate the controller's bounds and indices before capturing native actions."""
     arm_ids, finger_ids = _joint_ids(robot)
     limits = robot.data.soft_joint_pos_limits.torch[:, arm_ids]
-    lower = torch.maximum(limits[..., 0] + 0.02, limits.new_tensor(_ARM_LOWER))
-    upper = torch.minimum(limits[..., 1] - 0.02, limits.new_tensor(_ARM_UPPER))
+    lower, upper = arm_target_limits(limits)
     if not bool((lower < upper).all()):
         raise ValueError("Franka arm limits do not match the stacking workspace.")
     state.caches["actions.arm"].update(arm_ids=arm_ids, lower=lower, upper=upper)
@@ -78,7 +86,7 @@ def _arm_action(action, mask, robot, joint_pos_target, action_scale, max_delta, 
 
 def _gripper_action(action, mask, robot, joint_pos_target, joint_effort_target, cache):
     arm_ids, finger_ids = cache["arm_ids"], cache["finger_ids"]
-    fingers = (0.04 * (action >= 0).float()).expand(-1, len(finger_ids))
+    fingers = (GRIPPER_OPEN_POSITION * (action >= 0).float()).expand(-1, len(finger_ids))
     gravity = robot.data.gravity_compensation_forces.torch[:, cache["gravity_ids"]]
     effort = torch.where(torch.isfinite(gravity), gravity, 0.0)
     if mask is not None:
@@ -103,7 +111,7 @@ def _init_policy(ctx):
     device = robot.data.joint_pos.torch.device
     ctx.cache.update(
         hand_id=hand_id,
-        tool_offset=torch.tensor((0.0, 0.0, 0.1034), device=device),
+        tool_offset=torch.tensor(TOOL_OFFSET, device=device),
         vertical_offset=torch.tensor((0.0, 0.0, CUBE_SIZE), device=device),
         finger_sign=torch.tensor((1.0, -1.0), device=device),
     )
@@ -126,6 +134,11 @@ def _full_stack(pairs):
     return torch.stack(
         [pairs[:, middle, bottom] & pairs[:, top, middle] for bottom, middle, top in _CUBE_PERMUTATIONS], dim=1
     ).any(dim=1)
+
+
+def released_stack(positions: torch.Tensor, finger_pos: torch.Tensor) -> torch.Tensor:
+    """Check the three-cube arrangement and open gripper before applying the stability requirement."""
+    return _full_stack(_stack_pairs(positions)) & (finger_pos > 0.023).all(dim=1)
 
 
 def _policy(robot, cube_1, cube_2, cube_3, origins, previous_action, cache):
@@ -191,9 +204,12 @@ def _observations() -> dict:
 
 def _success(robot, cube_1, cube_2, cube_3, episode_length, stable_steps, minimum_steps, cache):
     poses, velocities = _cube_state(cube_1, cube_2, cube_3)
-    released = (robot.data.joint_pos.torch[:, cache["finger_ids"]] > 0.023).all(dim=1)
     slow = velocities[..., :3].abs().amax(dim=(1, 2)) < 0.10
-    stable = _full_stack(_stack_pairs(poses[..., :3])) & released & slow & (episode_length >= 3)
+    stable = (
+        released_stack(poses[..., :3], robot.data.joint_pos.torch[:, cache["finger_ids"]])
+        & slow
+        & (episode_length >= 3)
+    )
     stable_steps.copy_(torch.where(stable, stable_steps + 1.0, 0.0))
     return ((stable_steps >= 5.0) & (episode_length >= minimum_steps)).float()
 

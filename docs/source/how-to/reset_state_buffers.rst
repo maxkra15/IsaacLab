@@ -340,23 +340,33 @@ assignment; shared reset states fit any.
 Train Franka stacking with a demonstration bank
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-``Isaac-Stack-Cube-Franka-MDP2`` starts from randomized table states by default. To build a
-demonstration bank, sample frames before, during, and after each placement from rollouts of the
-same robot and scene. Replay candidate frames in simulation and keep finite, nonterminal starts
-with valid contacts. Match the task's ``RESET_OUTPUTS`` keys. Each row contains the robot joint
-positions, velocities, and position targets, the previous policy action, and each cube's
-center-of-mass velocity and root-link pose relative to the environment origin.
-
-Save the named tensors as a shared bank with ``torch.save({"states": states, "groups": None}, "demo.pt")``,
-where every tensor's first dimension indexes the same frames. Then run:
+``Isaac-Stack-Cube-Franka-MDP2`` starts from randomized table states by default. To train with
+additional reset starts, download the
+`ten Franka stacking demonstrations <https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.2/Isaac/IsaacLab/Mimic/franka_stack_datasets/dataset.hdf5>`__
+as ``dataset.hdf5`` and run the collector and PPO launcher.
 
 .. code-block:: bash
 
+   uv run python scripts/tools/collect_franka_stack_demo_resets.py \
+       --dataset-file dataset.hdf5 --out demo.pt
    uv run isaaclab train --rl_library rsl_rl --task Isaac-Stack-Cube-Franka-MDP2 \
        env.demo_reset_states=demo.pt
 
+The collector samples synchronized post-step states and actions and skips the last frame of each
+demonstration. The relative-IK recordings contain Cartesian actions. The collector initializes the
+PPO arm targets from measured joint positions, sets the arm action history to zero, and takes the
+gripper command from the recording. It restores each candidate in the registered Newton task
+and holds for eight control steps. It drops starts outside the arm's control limits and already
+released stacks. It also drops terminal or non-finite states and states where a lifted cube has
+separated from the gripper by the end of the hold. The bank retains the source episode and frame
+of each accepted row.
+
 The demo reset uses success-guided sampling, with a 35% chance of using the table reset. Play mode
 uses table starts for evaluation.
+
+For another task, map recording paths to its reset outputs with ``scripts/tools/collect_demo_reset_states.py``.
+For example, use ``--field joint_pos=states/articulation/robot/joint_position``. Complete the task's
+controller state and check candidates in its simulator, as the Franka collector does.
 
 Migrating existing reset configurations
 ---------------------------------------
