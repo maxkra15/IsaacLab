@@ -337,6 +337,43 @@ saves its reset states:
 Reset states per world or per group fit only runs with the same number of worlds and object
 assignment; shared reset states fit any.
 
+Train Franka stacking with a demonstration bank
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``Isaac-Stack-Cube-Franka-MDP2`` starts from randomized table states by default. To train with
+additional reset starts, download the
+`ten Franka stacking demonstrations <https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.2/Isaac/IsaacLab/Mimic/franka_stack_datasets/dataset.hdf5>`__
+as ``dataset.hdf5`` and run the collector and PPO launcher.
+
+.. code-block:: bash
+
+   uv run python scripts/tools/collect_franka_stack_demo_resets.py \
+       --dataset-file dataset.hdf5 --out demo.pt
+   uv run isaaclab train --rl_library rsl_rl --task Isaac-Stack-Cube-Franka-MDP2 \
+       env.demo_reset_states=demo.pt
+
+The collector samples synchronized post-step states and actions and skips the last frame of each
+demonstration. The relative-IK recordings contain Cartesian actions. The collector initializes the
+PPO arm targets from measured joint positions, sets the arm action history to zero, and takes the
+gripper command from the recording. It restores each candidate in the registered Newton task
+and holds for eight control steps. It drops starts outside the arm's control limits and already
+released stacks. It also drops terminal or non-finite states and states where a lifted cube has
+separated from the gripper by the end of the hold. The bank retains the source episode and frame
+of each accepted row.
+
+The demo reset uses success-guided sampling, with a 35% chance of using the table reset. Play mode
+uses table starts for evaluation.
+
+Add ``env.record_visited_resets=true`` to enable online reset sampling. Each environment starts
+with 32 states drawn from the demo bank and allocates 32 slots for native ``RecordVisited`` to
+fill with in-progress states. The same sampler draws from both sources, and the table reset
+probability stays at 35%. The training log reports how many states were recorded and how many
+resets used recorded states, demo states, or table starts.
+
+For another task, map recording paths to its reset outputs with ``scripts/tools/collect_demo_reset_states.py``.
+For example, use ``--field joint_pos=states/articulation/robot/joint_position``. Complete the task's
+controller state and check candidates in its simulator, as the Franka collector does.
+
 Migrating existing reset configurations
 ---------------------------------------
 
