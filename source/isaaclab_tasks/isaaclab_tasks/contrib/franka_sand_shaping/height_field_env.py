@@ -28,7 +28,7 @@ from .sand_shaping_env_cfg import (
     FrankaSandShapeSceneCfg,
     FrankaSandShapeWorkspaceEnvCfg,
 )
-from .shape_task import SoilShapeTask
+from .shape_task import RESET_STAGE_NAMES, SoilShapeTask
 
 
 @configclass
@@ -64,7 +64,7 @@ class FrankaHeightFieldEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     contact_reset_file: str | None = None
     """Optional bank of measured contact starts and their goals, with optional separate flat-start goals."""
     contact_reset_sgs: bool = False
-    """Adapt bank selection to recent binary success on each physical start and its matching goal."""
+    """Adapt bank selection to recent binary success, independently within each available reset stage."""
     binary_shape_reward: bool = False
     """Award one terminal reward for a sufficiently accurate, settled cut and deposit."""
     flexible_shape_receivers: bool = False
@@ -209,9 +209,28 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
                 # The normalized Beta score is 2*sqrt(p*(1-p)) when kappa=1.
                 score = BetaSamplingScoreCfg(target=0.5, kappa=1.0, weight=0.5)
                 config = ResetStateSamplerCfg(scores=[score], seed=self.cfg.seed or 0)
+                num_stages = 1
+                groups = None
+                catalog = None
+                if "reset_stage" in self._contact_bank:
+                    num_stages = len(RESET_STAGE_NAMES)
+                    stages = self._contact_bank["reset_stage"].cpu()
+                    counts = stages.bincount(minlength=num_stages)
+                    if not (counts == len(stages) // num_stages).all():
+                        raise ValueError("Success-guided sampling requires equal bank counts in all reset stages.")
+                    groups = torch.arange(self.num_envs, dtype=torch.int32, device=self.device).remainder(num_stages)
+                    catalog = stages.argsort(stable=True).to(self.device)
                 self._contact_sampler = ResetStateSampler(
-                    config, self.num_envs, len(self._contact_bank["height"]), self.device
+                    config,
+                    self.num_envs,
+                    len(self._contact_bank["height"]),
+                    self.device,
+                    group_ids=groups,
+                    num_groups=num_stages,
+                    state_ids=catalog,
                 )
+            if "reset_stage" in self._contact_bank:
+                self.shape_task.enable_stage_statistics()
             if "reset_kind" in self._contact_bank:
                 self._reset_kind = torch.zeros(self.num_envs, dtype=torch.uint8, device=self.device)
         self._previous_surface = self.surface.clone()
@@ -261,6 +280,8 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
                 "previous_pose": (7,),
                 "reaction": (3,),
             }
+            if "goal_initial_surface" in data:
+                shapes["goal_initial_surface"] = self.surface.shape[1:]
             bank = {}
             for name, tail in shapes.items():
                 array = data[name]
@@ -272,6 +293,15 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
                 if kind.shape != (n,) or kind.dtype != np.uint8 or (kind > 1).any():
                     raise ValueError("Expected uint8 reset kinds (0 for near-bed, 1 for in-contact).")
                 bank["reset_kind"] = torch.as_tensor(kind, device=self.device)
+            if "reset_stage" in data:
+                stage = data["reset_stage"]
+                if (
+                    stage.shape != (n,)
+                    or not np.issubdtype(stage.dtype, np.integer)
+                    or np.any((stage < 0) | (stage >= len(RESET_STAGE_NAMES)))
+                ):
+                    raise ValueError("Expected one valid integer reset stage per bank row.")
+                bank["reset_stage"] = torch.as_tensor(stage.astype(np.int64), device=self.device)
             if "flat_targets" in data:
                 flat_targets = data["flat_targets"]
                 if (
@@ -287,14 +317,21 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
         requires_contact = bank["reset_kind"] == 1 if "reset_kind" in bank else True
         if ((bank["reaction"][:, 2] <= 0) & requires_contact).any() or (bank["height"] < 0).any():
             raise ValueError("Contact rows require positive soil reaction and all column heights must be nonnegative.")
-        if "reset_kind" in bank:
+        if "reset_kind" in bank or "goal_initial_surface" in bank:
             # Equal-area averages preserve volume between the simulation and observation grids.
-            average_height = bank["height"].double().mean((-1, -2)) + self._bed_floor_z
-            average_target = bank["target"].double().mean((-1, -2))
+            average_height = bank["height"].mean((-1, -2), dtype=torch.float64) + self._bed_floor_z
+            average_target = bank["target"].mean((-1, -2), dtype=torch.float64)
             if (bank["target"] < self._bed_floor_z).any() or not torch.allclose(
                 average_height, average_target, rtol=0.0, atol=1.0e-6
             ):
                 raise ValueError("Measured targets must stay above the floor and conserve the height-field volume.")
+            if "goal_initial_surface" in bank:
+                reference = bank["goal_initial_surface"]
+                average_reference = reference.mean((-1, -2), dtype=torch.float64)
+                if (reference < self._bed_floor_z).any() or not torch.allclose(
+                    average_reference, average_target, rtol=0.0, atol=1.0e-6
+                ):
+                    raise ValueError("Goal references must stay above the floor and conserve the target volume.")
         return bank
 
     def _advance_soil(self):
@@ -341,6 +378,8 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             metrics["shape_contact_start"] = self.contact_start.clone()
             if "reset_kind" in self._contact_bank:
                 metrics["shape_reset_kind"] = self._reset_kind.clone()
+            if self.shape_task.reset_stage is not None:
+                metrics["shape_reset_stage"] = self.shape_task.reset_stage.clone()
         return reward, success | self.shape_task.invalid, timeout, metrics
 
     def _get_dones(self):
@@ -398,6 +437,8 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             self.contact_start[ids] = contact
             if "reset_kind" in bank:
                 self._reset_kind[ids] = torch.where(contact, bank["reset_kind"][rows] + 1, 0)
+            if self.shape_task.reset_stage is not None:
+                self.shape_task.reset_stage[ids] = torch.where(contact, bank["reset_stage"][rows], -1)
             q = torch.where(contact[:, None], bank["joint_position"][rows], q)
             v = torch.where(contact[:, None], bank["joint_velocity"][rows], v)
             self._joint_target[ids] = torch.where(contact[:, None], bank["joint_target"][rows], self._joint_target[ids])
@@ -423,14 +464,18 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
             self.soil.previous_pose[ids] = torch.where(contact[:, None], bank["previous_pose"][rows], previous)
             h, w = self.cfg.heightmap_shape
             self.surface[ids] = fine.view(count, h, 2, w, 2).mean((2, 4)) + self._bed_floor_z
+            surface = self.surface[ids]
             target = bank["target"][rows]
+            goal_initial = None
+            if "goal_initial_surface" in bank:
+                goal_initial = torch.where(contact[:, None, None], bank["goal_initial_surface"][rows], surface)
             if "flat_targets" in bank:
                 flat_rows = (draws[:, 0] * len(bank["flat_targets"])).long()
                 target = torch.where(contact[:, None, None], target, bank["flat_targets"][flat_rows])
                 rows = torch.where(contact, rows, len(bank["height"]) + flat_rows)
             self.shape_task.case_ids[ids] = rows
             self.shape_task.family[ids] = 6
-            self.shape_task.reset_target(ids, self.surface[ids], target)
+            self.shape_task.reset_target(ids, surface, target, goal_initial=goal_initial)
         self._previous_surface[ids] = self.surface[ids]
 
     def step(self, action):

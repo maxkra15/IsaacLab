@@ -19,6 +19,8 @@ from .surface_goals import (
     surface_receiver_mask,
 )
 
+RESET_STAGE_NAMES = ("Approach", "EarlyContact", "MidCut", "Finish")
+
 
 class SoilShapeTask:
     """A short or composite deposition target on one continuous physical sand bed."""
@@ -97,11 +99,19 @@ class SoilShapeTask:
         self.episode_totals = torch.zeros(6, dtype=torch.float64, device=cells.device)
         self.contact_start = None
         self.contact_episode_totals = None
+        self.reset_stage = None
+        self.stage_episode_totals = None
 
     def enable_contact_statistics(self):
         """Count physical endpoints separately for lanes restored in contact with the sand."""
         self.contact_start = torch.zeros_like(self.invalid)
         self.contact_episode_totals = torch.zeros_like(self.episode_totals)
+
+    def enable_stage_statistics(self):
+        """Count completed episodes by the physical stage at which each was restored."""
+        self.reset_stage = torch.full_like(self._ids, -1)
+        self.stage_episode_totals = self.episode_totals.new_zeros((len(RESET_STAGE_NAMES), len(self.episode_totals)))
+        self._stages = torch.arange(len(RESET_STAGE_NAMES), device=self._ids.device)
 
     @staticmethod
     def observation_size(
@@ -129,19 +139,21 @@ class SoilShapeTask:
         self.family[ids] = families
         self.reset_target(ids, surface[ids], surface[ids] + delta)
 
-    def reset_target(self, ids, initial, target):
-        """Start a new episode's return at zero relative to the remaining physical deformation."""
+    def reset_target(self, ids, initial, target, *, goal_initial=None):
+        """Reset progress at the measured start while optionally preserving the goal reference."""
         self.target[ids] = target
+        if goal_initial is None:
+            goal_initial = initial
         if self._initial_surface is not None:
-            self._initial_surface[ids] = initial
+            self._initial_surface[ids] = goal_initial
         if self.cut_mask is not None:
-            cut = surface_cut_mask(initial, target)
+            cut = surface_cut_mask(goal_initial, target)
             self.cut_mask[ids] = cut
-            error, _ = cut_goal_statistics(initial, target, initial, cut)
+            error, _ = cut_goal_statistics(goal_initial, target, initial, cut)
         elif self.receiver_mask is not None:
-            receiver = surface_receiver_mask(initial, target)
+            receiver = surface_receiver_mask(goal_initial, target)
             self.receiver_mask[ids] = receiver
-            error, _ = surface_goal_statistics(initial, target, initial, receiver)
+            error, _ = surface_goal_statistics(goal_initial, target, initial, receiver)
         else:
             error = (target - initial).abs().mean((-1, -2))
         self.initial_error_mm[ids] = 1000.0 * error
@@ -255,4 +267,8 @@ class SoilShapeTask:
         self.episode_totals.add_(endpoint.sum(1, dtype=torch.float64))
         if self.contact_start is not None:
             self.contact_episode_totals.add_((endpoint * self.contact_start).sum(1, dtype=torch.float64))
+        if self.reset_stage is not None:
+            stage_mask = self.reset_stage == self._stages[:, None]
+            total = (endpoint[None] * stage_mask[:, None]).sum(2, dtype=torch.float64)
+            self.stage_episode_totals.add_(total)
         return reward, success

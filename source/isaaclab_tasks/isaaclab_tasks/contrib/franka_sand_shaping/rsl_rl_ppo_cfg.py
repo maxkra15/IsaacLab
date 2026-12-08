@@ -13,6 +13,8 @@ from isaaclab.utils import configclass, replace
 
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg, RslRlRNNModelCfg
 
+from .shape_task import RESET_STAGE_NAMES
+
 
 @configclass
 class FrankaSandShapePPORunnerCfg(RslRlOnPolicyRunnerCfg):
@@ -55,10 +57,13 @@ class SoilJointPPO(PPO):
     def construct_algorithm(obs, env, cfg, device):
         algorithm = PPO.construct_algorithm(obs, env, cfg, device)
         task = env.unwrapped.shape_task
-        algorithm._totals = [task.episode_totals]
+        algorithm._totals = {"Soil": task.episode_totals}
         if task.contact_episode_totals is not None:
-            algorithm._totals.append(task.contact_episode_totals)
-        algorithm._previous = torch.zeros_like(torch.stack(algorithm._totals))
+            algorithm._totals["SoilContact"] = task.contact_episode_totals
+        if task.stage_episode_totals is not None:
+            for name, totals in zip(RESET_STAGE_NAMES, task.stage_episode_totals.unbind(), strict=True):
+                algorithm._totals[f"Soil{name}"] = totals
+        algorithm._previous = torch.zeros_like(torch.stack(tuple(algorithm._totals.values())))
         algorithm._windows = 0
         return algorithm
 
@@ -67,16 +72,16 @@ class SoilJointPPO(PPO):
         self._windows += 1
         if self._windows % 10:
             return losses, stats
-        totals = torch.stack(self._totals)
+        totals = torch.stack(tuple(self._totals.values()))
         counts = totals - self._previous
         self._previous.copy_(totals)
         if self.is_multi_gpu:
             torch.distributed.all_reduce(counts)
-        panels = {"Soil": counts[0]}
-        if len(counts) == 2:
-            panels.update({"SoilFlat": counts[0] - counts[1], "SoilContact": counts[1]})
-        for label, values in panels.items():
-            n, success, invalid, initial, final, progress = values.tolist()
+        panels = dict(zip(self._totals, counts, strict=True))
+        if "SoilContact" in panels:
+            panels["SoilFlat"] = panels["Soil"] - panels["SoilContact"]
+        for label, values in zip(panels, torch.stack(tuple(panels.values())).tolist(), strict=True):
+            n, success, invalid, initial, final, progress = values
             stats[f"{label}/completed_episodes"] = n
             if n:
                 stats[f"{label}/success_rate"] = success / n

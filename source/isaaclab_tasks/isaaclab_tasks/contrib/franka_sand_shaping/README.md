@@ -153,6 +153,19 @@ and robot state. The feedforward actor starts by tracking the held position at e
 are trainable throughout. The PPO logger records endpoint error, success and invalid exits separately
 for flat and contact starts every ten updates.
 
+For staged success-guided sampling, use `IsaacContrib-Franka-Soil-Manipulation` with
+`env.contact_reset_sgs=true` and `env.reset_bank_probability=1.0`. Set `reset_stage` per row
+to 0 (approach), 1 (early contact), 2 (mid-cut), or 3 (finish), with the same number of rows
+in each stage. The sampler assigns an equal share of environments to each stage, to within one
+environment, and adapts selection independently within each stage using recent binary outcomes.
+A uniform sampling weight keeps every valid row eligible. Report the success rate from approach
+starts separately from completion rates for partially shaped beds.
+
+Use `goal_initial_surface` to store the absolute goal reference surface alongside each target.
+This keeps the requested cut and extra-excavation limits fixed as the reset surface changes.
+The recorded initial error always reflects the actual reset surface. Banks without these optional
+arrays continue to use a single sampling pool and build the reward reference from the reset surface.
+
 ### Learn a short forward stroke from achieved surfaces
 
 On the same settled 6 mm, two-particles-per-voxel-edge snapshot, the warm-start experiment generates 256 physical strokes in the height-field model. Strokes start within 5 mm of the tool, turn up to 21.6° from forward, and travel 3.2–7.3 cm at depths of 6–16 mm. The demonstrator uses resolved-rate IK. The student receives the resulting surface as its goal. It learns seven joint references from the goal and episode phase, with joint tracking feedback in the native SAC actor. This tests a flat-bed motion primitive. The separate fork/corner evaluation tests transfer beyond the demonstrated family.
