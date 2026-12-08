@@ -60,7 +60,6 @@ def make_scene(num_envs: int, device: str) -> tuple[sim_utils.SimulationCfg, Obj
     # The invisible cuboid gives the historical tabletop its collision height at world z=0.
     scene.table.spawn.usd_path = f"{_ASSET_ROOT}/Props/Mounts/SeattleLabTable/table_instanceable.usd"
     scene.table.spawn.rigid_props = [UsdPhysicsRigidBodyCfg(kinematic_enabled=True)]
-    scene.plane.spawn.usd_path = f"{_ASSET_ROOT}/Environments/Grid/default_environment.usd"
     collision = [UsdPhysicsCollisionCfg(collision_enabled=True), PhysxCollisionCfg(contact_offset=0.0, rest_offset=0.0)]
     material = NewtonMaterialPropertiesCfg(
         static_friction=1.0,
