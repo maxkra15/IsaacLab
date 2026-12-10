@@ -32,7 +32,7 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def validate_batches(game, actions, source_rows, prefix, batch_size):
+def validate_batches(game, actions, source_rows, prefix, batch_size, rows):
     env = game.unwrapped
     lanes = torch.arange(env.num_envs, device=env.device)
     local = torch.arange(batch_size, device=env.device)
@@ -42,9 +42,9 @@ def validate_batches(game, actions, source_rows, prefix, batch_size):
     zero = torch.zeros_like(env._joint_target)
     bank_size = len(prefix)
     successes, invalids, success_ticks = [], [], []
-    for start in range(0, bank_size, batch_size):
-        size = min(batch_size, bank_size - start)
-        start_rows = (start + local.clamp_max(size - 1)).repeat(len(RUN))
+    for start in range(0, len(rows), batch_size):
+        size = min(batch_size, len(rows) - start)
+        start_rows = rows[start + local.clamp_max(size - 1)].repeat(len(RUN))
         row_actions = source_rows[start_rows]
         phase = prefix[start_rows]
         env._contact_draw_index.copy_(lanes)
@@ -82,10 +82,27 @@ def validate_batches(game, actions, source_rows, prefix, batch_size):
         invalids.append(bad.view(len(RUN), batch_size)[:, :size].cpu().numpy())
         success_ticks.append(tick.view(len(RUN), batch_size)[:, :size].cpu().numpy())
         print(
-            f"Replayed {start + size}/{bank_size} rows. Expert, hold, lift successes {successes[-1].sum(1).tolist()}",
+            f"Replayed {start + size}/{len(rows)} rows. Expert, hold, lift successes {successes[-1].sum(1).tolist()}",
             flush=True,
         )
     return tuple(np.concatenate(parts, axis=1) for parts in (successes, invalids, success_ticks))
+
+
+def select_stage_rows(indices, case_id, strata, count, rng):
+    """Favor distinct paths per stratum, then interleave strata within the stage."""
+    bins = [indices] if strata is None else [indices[strata[indices] == value] for value in np.unique(strata[indices])]
+    queues = []
+    for bin_rows in bins:
+        order = rng.permutation(bin_rows)
+        seen = Counter()
+        repetition = np.empty(len(order), dtype=np.int64)
+        for i, row in enumerate(order):
+            source = int(case_id[row])
+            repetition[i] = seen[source]
+            seen[source] += 1
+        queues.append(order[np.argsort(repetition, kind="stable")])
+    position = np.concatenate([np.arange(len(queue)) for queue in queues])
+    return np.concatenate(queues)[np.argsort(position, kind="stable")[:count]]
 
 
 def main():
@@ -97,6 +114,9 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--flat-state", type=Path, required=True)
     parser.add_argument("--balance", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--recheck", action="store_true", help="Repeat qualification on surviving rows in different trays."
+    )
     args = parser.parse_args()
     if args.batch <= 0:
         parser.error("Batch size must be positive.")
@@ -114,8 +134,11 @@ def main():
         prefix = bank["control"]
         staged = bank["reset_stage"]
         case_id = bank["case_id"]
+        strata = bank.get("reset_stratum")
         if "goal_initial_surface" not in bank or not len(case_id):
             parser.error("The candidate archive must contain nonempty staged resets.")
+        if strata is not None and (strata.shape != staged.shape or strata.dtype.kind not in "iu"):
+            parser.error("Reset strata must be integer labels with one value per candidate.")
         if not (bank["draw_seed"] == routes["draw_seed"]).all():
             parser.error("Candidate and route archives must use the same design seed.")
         if not np.issubdtype(prefix.dtype, np.integer) or (prefix < 0).any() or (prefix >= HORIZON).any():
@@ -144,13 +167,31 @@ def main():
         gym.make(TASK, cfg=cfg) as game,
         torch.inference_mode(),
     ):
+        device_cases = torch.as_tensor(deltas, device=args.device)
+        device_routes = torch.as_tensor(route_position, device=args.device)
+        device_prefix = torch.as_tensor(prefix, device=args.device)
         success, invalid, tick = validate_batches(
-            game,
-            torch.as_tensor(deltas, device=args.device),
-            torch.as_tensor(route_position, device=args.device),
-            torch.as_tensor(prefix, device=args.device),
-            batch_size,
+            game, device_cases, device_routes, device_prefix, batch_size, torch.arange(len(prefix), device=args.device)
         )
+        rechecked = 0
+        if args.recheck:
+            eligible = np.flatnonzero(success[0] & ~success[1:].any(0) & ~invalid.any(0))
+            # Select new tray lanes independently of collection and the first replay.
+            shuffled = np.random.default_rng(401_551).permutation(eligible)
+            rechecked = len(shuffled)
+            if rechecked:
+                fresh_success, fresh_invalid, fresh_tick = validate_batches(
+                    game,
+                    device_cases,
+                    device_routes,
+                    device_prefix,
+                    batch_size,
+                    torch.as_tensor(shuffled, device=args.device),
+                )
+                success[0, shuffled] &= fresh_success[0]
+                success[1:, shuffled] |= fresh_success[1:]
+                invalid[:, shuffled] |= fresh_invalid
+                tick[0, shuffled] = np.maximum(tick[0, shuffled], fresh_tick[0])
     expert, hold, lift = success
     accepted = expert & ~hold & ~lift & ~invalid.any(0)
     qualified = [np.flatnonzero(accepted & (staged == stage)) for stage in range(4)]
@@ -162,16 +203,7 @@ def main():
         # goal only after taking one from every route that produced that phase.
         rng = np.random.default_rng(829_093)
         cap = min(counts)
-        selected = []
-        for indices in qualified:
-            order = rng.permutation(indices)
-            seen = Counter()
-            repetition = np.empty(len(order), dtype=np.int64)
-            for i, j in enumerate(order):
-                source = int(case_id[j])
-                repetition[i] = seen[source]
-                seen[source] += 1
-            selected.append(order[np.argsort(repetition, kind="stable")[:cap]])
+        selected = [select_stage_rows(indices, case_id, strata, cap, rng) for indices in qualified]
     else:
         selected = qualified
     rows = np.concatenate(selected)
@@ -180,7 +212,11 @@ def main():
             key: bank[key] if key in METADATA else bank[key][rows] for key in bank.files if key != "flat_targets"
         }
         payload["expert_success_tick"] = tick[0, rows]
-        payload["flat_targets"] = payload["target"][payload["reset_stage"] == 0]
+        approach = np.flatnonzero(payload["reset_stage"] == 0)
+        if strata is not None:
+            _, unique = np.unique(payload["case_id"][approach], return_index=True)
+            approach = approach[np.sort(unique)]
+        payload["flat_targets"] = payload["target"][approach]
     temporary = args.output.with_suffix(".tmp")
     with temporary.open("wb") as stream:
         np.savez_compressed(stream, **payload)
@@ -207,6 +243,19 @@ def main():
         "published": len(rows),
         "elapsed_s": time.monotonic() - start,
     }
+    if args.recheck:
+        report["rechecked_in_shuffled_trays"] = rechecked
+    if strata is not None:
+        report["strata"] = [
+            {
+                "stratum": int(value),
+                "tested": int((strata == value).sum()),
+                "qualified": int((accepted & (strata == value)).sum()),
+                "published": int((strata[rows] == value).sum()),
+                "distinct_goals": int(len(np.unique(case_id[rows[strata[rows] == value]]))),
+            }
+            for value in np.unique(strata)
+        ]
     args.output.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

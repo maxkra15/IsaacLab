@@ -51,7 +51,7 @@ def snapshot(env):
     }
 
 
-def collect(game, draws, noise, stride, record_bank, stage_checkpoints=0):
+def collect(game, draws, noise, stride, record_bank, stage_checkpoints=0, entry_coverage=False):
     """Advance independent exploratory controls and measure the resulting target."""
     env = game.unwrapped
     game.reset()
@@ -65,11 +65,26 @@ def collect(game, draws, noise, stride, record_bank, stage_checkpoints=0):
     yaw = (draws[:, 2] - 0.5) * 1.8
     rotation = quat_mul(quat_from_angle_axis(yaw, vertical), home[:, 3:])
     start_xy = draws[:, :2] * flat.new_tensor((0.18, 0.20)) + flat.new_tensor((0.412, -0.10))
-    above_start = torch.cat((start_xy, bed_z[:, None] + 0.052), dim=1)
-    near_start = torch.cat((start_xy, bed_z[:, None] + 0.004 + 0.003 * draws[:, 3:4]), dim=1)
+    above_xy = start_xy
+    near_offset = 0.004 + 0.003 * draws[:, 3:4]
+    descent_steps = 7
+    if entry_coverage:
+        # Vary the actual replay, so the arm, servo, and soil snapshots stay consistent.
+        # Retain nominal trajectories across the original support.
+        perturbed = draws[:, 16:17] >= 0.25
+        start_xy = start_xy + (draws[:, 9:11] - 0.5) * 0.04 * perturbed
+        above_xy = start_xy + (draws[:, 11:13] - 0.5) * 0.03 * perturbed
+        tilt_heading = 2 * math.pi * draws[:, 13]
+        tilt_axis = torch.stack((tilt_heading.cos(), tilt_heading.sin(), torch.zeros_like(tilt_heading)), dim=1)
+        tilt = quat_from_angle_axis(0.24 * (draws[:, 14] - 0.5) * perturbed[:, 0], tilt_axis)
+        rotation = quat_mul(tilt, rotation)
+        near_offset = torch.where(perturbed, 0.002 + 0.011 * draws[:, 3:4], near_offset)
+        descent_steps = torch.where(perturbed[:, 0], 4 + 8 * draws[:, 15], descent_steps)
+    above_start = torch.cat((above_xy, bed_z[:, None] + 0.052), dim=1)
+    near_start = torch.cat((start_xy, bed_z[:, None] + near_offset), dim=1)
     terminated = torch.zeros_like(ids, dtype=torch.bool)
     commands, deltas, robots, surfaces = [], [], [], []
-    contacts, contact_surfaces, contact_ticks = [], [], []
+    contacts, contact_surfaces, contact_ticks, contact_clearances = [], [], [], []
 
     def step(command):
         if len(commands) % stride == 0:
@@ -81,14 +96,23 @@ def collect(game, draws, noise, stride, record_bank, stage_checkpoints=0):
         commands.append(env._joint_target.clone())
         deltas.append((env._joint_target - before) / env.cfg.joint_position_step)
 
-    def interpolate(begin, end, orientation, count):
+    def record_contact():
+        contacts.append(snapshot(env) if record_bank else env.soil.reaction[:, 2].clone())
+        contact_surfaces.append(env.surface.clone())
+        contact_ticks.append(len(commands))
+        if entry_coverage:
+            contact_clearances.append(env._shaper_clearance(tops=env.soil.height))
+
+    def interpolate(begin, end, orientation, count, *, record_entry=False):
         for frame in range(1, count + 1):
             u = frame / count
             point = torch.lerp(begin, end, u * u * (3.0 - 2.0 * u))
             step(command_joints(env, point, orientation))
+            if record_entry and frame >= count - 7:
+                record_contact()
 
     interpolate(home[:, :3], above_start, rotation, APPROACH)
-    interpolate(above_start, near_start, rotation, LOWER)
+    interpolate(above_start, near_start, rotation, LOWER, record_entry=entry_coverage)
     near_clearance = env._shaper_clearance(tops=env.soil.height)
     near_ok = (near_clearance >= 0.001) & (near_clearance <= 0.019) & (env.soil.reaction[:, 2] <= CONTACT_FORCE)
     near = snapshot(env) if record_bank else None
@@ -108,7 +132,8 @@ def collect(game, draws, noise, stride, record_bank, stage_checkpoints=0):
         twist[:, 1] = speed * theta.sin()
         # Stay close to the bed while the random joint motion explores contact.
         # This correction uses arm height and the original bed level only.
-        descent = min((frame + 1) / 7.0, 1.0)
+        descent = (frame + 1) / descent_steps
+        descent = descent.clamp_max(1.0) if entry_coverage else min(descent, 1.0)
         approach_z = torch.lerp(near_start[:, 2], bed_z - depth, descent)
         twist[:, 2] = (0.35 * (approach_z - env.tool_pose_e[:, 2])).clamp(-0.004, 0.004)
         twist[:, 5] = yaw_rate
@@ -118,9 +143,7 @@ def collect(game, draws, noise, stride, record_bank, stage_checkpoints=0):
         step(env._joint_target + delta.clamp(-0.065, 0.065))
         contact_seen.logical_or_(env.soil.reaction[:, 2] > CONTACT_FORCE)
         if stage_checkpoints or (frame + 1) % 3 == 0 or (record_bank and frame >= EXPLORE - 5):
-            contacts.append(snapshot(env) if record_bank else env.soil.reaction[:, 2].clone())
-            contact_surfaces.append(env.surface.clone())
-            contact_ticks.append(len(commands))
+            record_contact()
 
     end = env.tool_pose_e.clone()
     before_lift = env.surface.clone()
@@ -194,7 +217,10 @@ def collect(game, draws, noise, stride, record_bank, stage_checkpoints=0):
             valid,
             cell_area,
             stage_checkpoints,
+            clearances=torch.stack(contact_clearances, dim=1) if entry_coverage else None,
         )
+        if entry_coverage:
+            bank["entry_perturbed"] = perturbed[bank["lane"], 0]
     elif record_bank:
         # Keep an approach and a mid-stroke state, then add a later contact
         # when the remaining exploration advanced the goal before any lift.
@@ -256,8 +282,10 @@ def staged_resets(
     valid,
     cell_area,
     checkpoints,
+    *,
+    clearances=None,
 ):
-    """Select reset phases by the fraction of the original requested cut volume still in error."""
+    """Select reset phases by tool clearance and the remaining requested cut-volume error."""
     cut_mask = surface_cut_mask(flat, target)
     requested = ((flat - target) * cut_mask).sum((1, 2)).clamp_min(1.0e-8)
     residual = ((target[:, None] - intermediate).abs() * cut_mask[:, None]).sum((2, 3)) / requested[:, None]
@@ -266,29 +294,43 @@ def staged_resets(
     _, endpoint_ok = cut_goal_statistics(flat, target, target, cut_mask)
     _, near_done = cut_goal_statistics(flat, target, near_surface, cut_mask)
     valid = valid & endpoint_ok & ~near_done
-    lane = valid.nonzero().flatten()
-    approach = torch.stack((lane, torch.full_like(lane, -1), torch.zeros_like(lane)), 1)
-    candidate_parts = [approach]
     contact_poses = torch.stack([row["previous_pose"] for row in contacts], dim=1)
     travel = (end[:, None, :2] - contact_poses[..., :2]).norm(dim=2)
     approach_residual = ((target - near_surface).abs() * cut_mask).sum((1, 2)) / requested
     pre_lift_residual = ((target - before_lift).abs() * cut_mask).sum((1, 2)) / requested
-    eligible = (
-        valid[:, None]
-        & (contact_force > CONTACT_FORCE)
-        & (travel >= 0.007)
-        & (pre_lift_residual[:, None] <= residual - 0.12)
-        & (residual <= approach_residual[:, None] - 0.025)
-    )
+    contact = contact_force > CONTACT_FORCE
+    cutting = valid[:, None] & contact & (travel >= 0.007) & (pre_lift_residual[:, None] <= residual - 0.12)
+    progressed = cutting & (residual <= approach_residual[:, None] - 0.025)
+    candidate_parts = []
+
+    def select(stage, stratum, values, lower, upper, eligible):
+        bins = (values >= lower) & (values < upper) & eligible
+        rank = (values - (lower + upper) / 2).abs().masked_fill(~bins, torch.inf)
+        for frame in rank.argsort(1)[:, :checkpoints].T:
+            lanes = bins[ids, frame].nonzero().flatten()
+            candidate_parts.append(
+                torch.stack((lanes, frame[lanes], torch.full_like(lanes, stage), torch.full_like(lanes, stratum)), 1)
+            )
+
+    if clearances is None:
+        lane = valid.nonzero().flatten()
+        zeros = torch.zeros_like(lane)
+        candidate_parts.append(torch.stack((lane, torch.full_like(lane, -1), zeros, zeros), 1))
+        select(1, 3, residual, 0.84, 1.04, progressed)
+    else:
+        lane = ids[:0]
+        before_contact = valid[:, None] & (contact.cumsum(dim=1) == 0)
+        for stratum, lower, upper in ((0, 0.006, 0.024), (1, 0.002, 0.006), (2, 0.0, 0.002)):
+            select(0, stratum, clearances, lower, upper, before_contact)
+        # Near-zero target deformation after contact is deliberately sampled here.
+        select(1, 3, residual, 0.975, 1.10, cutting)
+        select(1, 4, residual, 0.925, 0.975, cutting)
+        select(1, 5, residual, 0.84, 0.925, cutting)
     # The success threshold is 0.45 of the original requested cut volume.
-    for stage, lower, upper in ((1, 0.84, 1.04), (2, 0.67, 0.84), (3, 0.455, 0.67)):
-        bins = (residual >= lower) & (residual < upper) & eligible
-        error = (residual - (lower + upper) / 2).abs().masked_fill(~bins, torch.inf)
-        for frame in error.argsort(1)[:, :checkpoints].T:
-            selected = (bins[ids, frame]).nonzero().flatten()
-            candidate_parts.append(torch.stack((selected, frame[selected], torch.full_like(selected, stage)), 1))
+    select(2, 6, residual, 0.67, 0.84, progressed)
+    select(3, 7, residual, 0.455, 0.67, progressed)
     selected = torch.cat(candidate_parts)
-    source_lanes, frames, stages = selected.T
+    source_lanes, frames, stages, strata = selected.T
     contact_lanes, contact_frames = source_lanes[len(lane) :], frames[len(lane) :]
     bank = {
         key: torch.cat((value[lane], torch.stack([row[key] for row in contacts], dim=1)[contact_lanes, contact_frames]))
@@ -306,6 +348,9 @@ def staged_resets(
         control=torch.cat((torch.full_like(lane, APPROACH + LOWER), ticks[contact_frames])),
         remaining_fraction=torch.cat((approach_residual[lane], residual[contact_lanes, contact_frames])),
     )
+    if clearances is not None:
+        bank["reset_stratum"] = strata.to(torch.uint8)
+        bank["tool_clearance_m"] = clearances[contact_lanes, contact_frames]
     return bank
 
 
@@ -324,7 +369,12 @@ def main():
         "--stage-checkpoints",
         type=int,
         default=0,
-        help="Enable staged excavation resets and keep up to this many contact waypoints per trajectory and stage.",
+        help="Enable staged reset collection and retain up to this many waypoints per trajectory and coverage bin.",
+    )
+    parser.add_argument(
+        "--entry-coverage",
+        action="store_true",
+        help="Record dispersed above-bed and first-touch resets from jittered physical rollouts.",
     )
     args = parser.parse_args()
     if min(args.count, args.batch, args.observation_stride) < 1 or args.offset < 0:
@@ -334,11 +384,14 @@ def main():
 
     if args.stage_checkpoints < 0 or (args.stage_checkpoints and args.contact_output is None):
         parser.error("Staged waypoints require a nonnegative count and an explicit --contact-output.")
+    if args.entry_coverage and not args.stage_checkpoints:
+        parser.error("--entry-coverage requires --stage-checkpoints.")
     if args.stage_checkpoints and args.split != "train" and (args.offset % 2 or args.count % 2):
         parser.error("Paired staged draws require an even offset and count.")
     seed = {"train": 416_363, "validation": 957_287, "eval": 661_693}[args.split]
+    draw_dimensions = 17 if args.entry_coverage else 9
     if args.stage_checkpoints:
-        generator = torch.quasirandom.SobolEngine(37, scramble=True, seed=seed)
+        generator = torch.quasirandom.SobolEngine(draw_dimensions + 28, scramble=True, seed=seed)
         if args.offset:
             generator.fast_forward(args.offset)
         design = generator.draw(args.count)
@@ -348,11 +401,17 @@ def main():
     if args.split != "train":
         # Matched pairs share physical approach and start. Their interaction
         # and the resulting target surfaces are independently sampled.
-        design[1::2, :4] = design[0 : 2 * len(design[1::2]) : 2, :4].clone()
+        paired = design[0 : 2 * len(design[1::2]) : 2]
+        design[1::2, :4] = paired[:, :4].clone()
+        if args.entry_coverage:
+            design[1::2, 9:17] = paired[:, 9:17].clone()
     if not args.stage_checkpoints:
         design = design[args.offset :]
-    draws = design[:, :9]
-    noise = (design[:, 9:].reshape(-1, 4, 7) - 0.5) * 0.010
+    draws = design[:, :draw_dimensions]
+    noise_amplitude = 0.010
+    if args.entry_coverage:
+        noise_amplitude = 0.010 + 0.014 * (draws[:, 16:17, None] >= 0.25)
+    noise = (design[:, draw_dimensions:].reshape(-1, 4, 7) - 0.5) * noise_amplitude
     batch = min(args.batch, args.count)
     cfg = parse_env_cfg(TASK, device=args.device, num_envs=batch)
     cfg.flat_state_file = str(args.flat_state.resolve())
@@ -385,6 +444,7 @@ def main():
                 args.observation_stride,
                 args.contact_output is not None,
                 args.stage_checkpoints,
+                args.entry_coverage,
             )
             routes["case_id"] = (args.offset + indices).to(env.device)
             if args.split != "train":
@@ -402,6 +462,9 @@ def main():
             if args.stage_checkpoints and bank:
                 totals = np.bincount(bank["reset_stage"][lane < size].cpu().numpy(), minlength=4)
                 stages = f", stages {totals}"
+                if args.entry_coverage:
+                    strata = np.bincount(bank["reset_stratum"][lane < size].cpu().numpy(), minlength=8)
+                    stages += f", strata {strata}"
             print(f"Measured {start + size}/{args.count}, qualified {int(keep.sum())}/{size}{stages}", flush=True)
 
     routes = {key: np.concatenate(parts) for key, parts in route_arrays.items()}

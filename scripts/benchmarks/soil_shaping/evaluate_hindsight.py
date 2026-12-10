@@ -70,7 +70,7 @@ def evaluate(args):
     cfg.binary_shape_reward = True
     cfg.flexible_shape_receivers = args.flexible_receivers
     cfg.cut_only_shape = args.cut_only
-    cfg.observe_episode_time = False
+    cfg.observe_episode_time = args.observe_episode_time
     cfg.absolute_joint_positions = False
     cfg.integrate_joint_targets = True
     cfg.decimation = round(control_dt / cfg.sim.dt)
@@ -162,6 +162,11 @@ def main():
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--reset-bank", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument(
+        "--observe-episode-time",
+        action="store_true",
+        help="Match the countdown input of policies trained with episode-time observations.",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=64)
     objective = parser.add_mutually_exclusive_group()

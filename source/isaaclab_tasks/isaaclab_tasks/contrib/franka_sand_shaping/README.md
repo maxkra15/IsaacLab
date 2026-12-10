@@ -166,6 +166,30 @@ This keeps the requested cut and extra-excavation limits fixed as the reset surf
 The recorded initial error always reflects the actual reset surface. Banks without these optional
 arrays continue to use a single sampling pool and build the reward reference from the reset surface.
 
+### Cover entry into the soil
+
+Start from measured rollout frames just above the surface, at first contact, and during the
+first part of the cut. The collector varies the approach position, tool orientation, descent,
+and correlated joint motion. Each row retains the synchronized joint and soil state,
+the source route, and the control index. The sparse reward and the four SGS stages use the
+same task configuration.
+
+```bash
+uv run --no-sync python scripts/benchmarks/soil_shaping/collect_hindsight.py \
+  --flat-state "$bed" --split train --count 16384 --batch 1024 \
+  --stage-checkpoints 2 --entry-coverage --observation-stride 21 \
+  --output routes.npz --contact-output candidates.npz
+uv run --no-sync python scripts/benchmarks/soil_shaping/qualify_hindsight.py \
+  candidates.npz routes.npz train-bank.npz --flat-state "$bed" --recheck
+```
+
+The qualifier replays the remaining source controls, a hold, and a vertical lift over the
+training horizon. It retains rows that succeed with the source controls and fail under both
+alternatives. Rechecking in shuffled trays accounts for small replica-dependent differences.
+Rows are balanced across stages and drawn across clearance and cut-progress bins within each
+stage. For checkpoint comparison, reuse a fixed held-out approach panel and pass
+`--observe-episode-time` to `evaluate_hindsight.py` for actors trained with the countdown.
+
 ### Learn a short forward stroke from achieved surfaces
 
 On the same settled 6 mm, two-particles-per-voxel-edge snapshot, the warm-start experiment generates 256 physical strokes in the height-field model. Strokes start within 5 mm of the tool, turn up to 21.6° from forward, and travel 3.2–7.3 cm at depths of 6–16 mm. The demonstrator uses resolved-rate IK. The student receives the resulting surface as its goal. It learns seven joint references from the goal and episode phase, with joint tracking feedback in the native SAC actor. This tests a flat-bed motion primitive. The separate fork/corner evaluation tests transfer beyond the demonstrated family.
