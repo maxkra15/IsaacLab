@@ -180,12 +180,13 @@ uv run --no-sync python scripts/benchmarks/soil_shaping/collect_hindsight.py \
   --stage-checkpoints 2 --entry-coverage --observation-stride 21 \
   --output routes.npz --contact-output candidates.npz
 uv run --no-sync python scripts/benchmarks/soil_shaping/qualify_hindsight.py \
-  candidates.npz routes.npz train-bank.npz --flat-state "$bed" --recheck
+  candidates.npz routes.npz train-bank.npz --flat-state "$bed" --recheck --max-column-height 0.25
 ```
 
 The qualifier replays the remaining source controls, a hold, and a vertical lift over the
 training horizon. It retains rows that succeed with the source controls and fail under both
 alternatives. Rechecking in shuffled trays accounts for small replica-dependent differences.
+The column-height limit removes isolated height-field spikes from the shallow bed.
 Rows are balanced across stages and drawn across clearance and cut-progress bins within each
 stage. For checkpoint comparison, reuse a fixed held-out approach panel and pass
 `--observe-episode-time` to `evaluate_hindsight.py` for actors trained with the countdown.

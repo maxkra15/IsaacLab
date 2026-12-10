@@ -115,11 +115,20 @@ def main():
     parser.add_argument("--flat-state", type=Path, required=True)
     parser.add_argument("--balance", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
+        "--max-column-height",
+        type=float,
+        help="Discard candidates above this fine-grid soil height in meters.",
+    )
+    parser.add_argument(
         "--recheck", action="store_true", help="Repeat qualification on surviving rows in different trays."
     )
     args = parser.parse_args()
     if args.batch <= 0:
         parser.error("Batch size must be positive.")
+    if args.max_column_height is not None and (
+        not np.isfinite(args.max_column_height) or args.max_column_height <= 0.0
+    ):
+        parser.error("Maximum column height must be finite and positive.")
     if args.output.resolve() in {args.candidate.resolve(), args.route.resolve(), args.flat_state.resolve()}:
         parser.error("The output must be separate from the input files.")
 
@@ -135,6 +144,11 @@ def main():
         staged = bank["reset_stage"]
         case_id = bank["case_id"]
         strata = bank.get("reset_stratum")
+        height_ok = (
+            bank["height"].max(axis=(1, 2)) <= args.max_column_height
+            if args.max_column_height is not None
+            else np.ones(len(case_id), dtype=bool)
+        )
         if "goal_initial_surface" not in bank or not len(case_id):
             parser.error("The candidate archive must contain nonempty staged resets.")
         if strata is not None and (strata.shape != staged.shape or strata.dtype.kind not in "iu"):
@@ -175,7 +189,7 @@ def main():
         )
         rechecked = 0
         if args.recheck:
-            eligible = np.flatnonzero(success[0] & ~success[1:].any(0) & ~invalid.any(0))
+            eligible = np.flatnonzero(height_ok & success[0] & ~success[1:].any(0) & ~invalid.any(0))
             # Select new tray lanes independently of collection and the first replay.
             shuffled = np.random.default_rng(401_551).permutation(eligible)
             rechecked = len(shuffled)
@@ -193,7 +207,7 @@ def main():
                 invalid[:, shuffled] |= fresh_invalid
                 tick[0, shuffled] = np.maximum(tick[0, shuffled], fresh_tick[0])
     expert, hold, lift = success
-    accepted = expert & ~hold & ~lift & ~invalid.any(0)
+    accepted = height_ok & expert & ~hold & ~lift & ~invalid.any(0)
     qualified = [np.flatnonzero(accepted & (staged == stage)) for stage in range(4)]
     if any(len(indices) == 0 for indices in qualified):
         raise RuntimeError(f"No qualified rows in a phase: {[len(indices) for indices in qualified]}")
@@ -245,6 +259,9 @@ def main():
     }
     if args.recheck:
         report["rechecked_in_shuffled_trays"] = rechecked
+    if args.max_column_height is not None:
+        report["max_column_height_m"] = args.max_column_height
+        report["rejected_column_height"] = int((~height_ok).sum())
     if strata is not None:
         report["strata"] = [
             {
