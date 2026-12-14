@@ -60,7 +60,7 @@ def demonstrated_path(env, design):
     home = env.tool_pose_e.clone()
     start = home[:, :3].clone()
     start[:, :2] += (design[:, :2] - 0.5) * 0.055
-    start[:, 2] = env.surface.flatten(1).median(1).values - (0.006 + 0.010 * design[:, 2])
+    start[:, 2] = env.surface_in_tray_frame.flatten(1).median(1).values - (0.006 + 0.010 * design[:, 2])
     end = start.clone()
     angle = (design[:, 3] - 0.5) * 2.0 * math.pi
     direction = torch.stack((angle.cos(), angle.sin()), -1)
@@ -101,7 +101,7 @@ def demonstration_action(env, rotation, path, bend, step):
 def assign(env, target):
     task = env.shape_task
     task.target.copy_(target)
-    task.initial_error_mm.copy_((target - env.surface).abs().mean((1, 2)) * 1000)
+    task.initial_error_mm.copy_((target - env.surface_in_tray_frame).abs().mean((1, 2)) * 1000)
     task.error_mm.copy_(task.initial_error_mm)
     task._potential.zero_()
     task.progress.zero_()
@@ -117,7 +117,7 @@ def collect(game, design):
     """Collect joint labels before physics, then substitute the future settled surface into each observation."""
     env = game.unwrapped
     game.reset()
-    reference = env.surface.clone()
+    reference = env.surface_in_tray_frame.clone()
     pixels = reference[0].numel()
     rotation, path, bend = demonstrated_path(env, design)
     # Suppress success resets during data collection. This arbitrary sentinel never enters a student's dataset.
@@ -135,14 +135,11 @@ def collect(game, design):
     chord = trace[104] - trace[54]
     cross = (trace[79][:, 1] - trace[54][:, 1]) * chord[:, 0] - (trace[79][:, 0] - trace[54][:, 0]) * chord[:, 1]
     actual_sag = cross / chord.norm(dim=1).clamp_min(1e-6)
-    target = env.surface.clone()
+    target = env.surface_in_tray_frame.clone()
     valid = (
         (env.episode_length_buf == path[-1][0])
-        & torch.isfinite(env.surface).all((1, 2))
-        & (
-            (env.surface - (0.05 * obs[-1][:, -2 * pixels : -pixels]).reshape_as(env.surface)).abs().amax((1, 2))
-            <= 0.0015
-        )
+        & torch.isfinite(target).all((1, 2))
+        & ((target - (0.05 * obs[-1][:, -2 * pixels : -pixels]).reshape_as(target)).abs().amax((1, 2)) <= 0.0015)
         & (env._shaper_clearance(tops=None if hasattr(env, "training_window") else env.soil.height) > 0.004)
         & ((target - reference).abs().mean((1, 2)) > 0.000015)
     )
@@ -277,9 +274,9 @@ def score(
     game.reset()
     assign(env, target)
     if pass_reference is not None:
-        env.shape_task.set_pass_reference(env.surface, pass_reference, target)
+        env.shape_task.set_pass_reference(env.surface_in_tray_frame, pass_reference, target)
     before = env.shape_task.initial_error_mm.clone()
-    start = env.surface.clone()
+    start = env.surface_in_tray_frame.clone()
     achieved = start.clone()
     controls = torch.zeros_like(before, dtype=torch.long)
     done = torch.zeros_like(chosen)
@@ -297,7 +294,7 @@ def score(
     for step in range(1, env.max_episode_length + 1):
         x = env._get_observations()["policy"]
         if condition in ("shuffled", "opposite_bend"):
-            x[:, -target[0].numel() :] = ((permuted - env.surface) / 0.02).flatten(1)
+            x[:, -target[0].numel() :] = ((permuted - env.surface_in_tray_frame) / 0.02).flatten(1)
         if condition == "teacher":
             a = demonstration_action(env, rotation, path, bend, min(step, path[-1][0]))
         else:
@@ -313,7 +310,7 @@ def score(
         invalid |= ended & info["shape_invalid"]
         done |= ended
         if step == snapshot_at:
-            snapshot = torch.where(done[:, None, None], achieved, env.surface).clone()
+            snapshot = torch.where(done[:, None, None], achieved, env.surface_in_tray_frame).clone()
     if not done.all():
         raise RuntimeError("The rollout did not return one endpoint per case.")
     torch.testing.assert_close(

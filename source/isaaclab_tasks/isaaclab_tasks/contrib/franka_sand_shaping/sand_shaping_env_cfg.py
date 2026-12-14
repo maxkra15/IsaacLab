@@ -33,6 +33,18 @@ from isaaclab.visualizers import VisualizerCfg
 
 from isaaclab_assets.robots.franka import FRANKA_PANDA_CFG
 
+from .crate_geometry import (
+    BED_FLOOR_Z,
+    BED_RIM_Z,
+    BED_X,
+    BED_Y,
+    CRATE_BASE_THICKNESS,
+    CRATE_COLOR,
+    CRATE_WALL_THICKNESS,
+    SAND_TOP_Z,
+    crate_visual_boxes,
+)
+
 if TYPE_CHECKING:
     from pxr import Usd
 
@@ -55,17 +67,11 @@ SHAPER_PLATE = (-0.004, 0.032, 0.008)
 SHAPER_TCP = (0.0, 0.0, _SHAPER_PAD_Z - SHAPER_PAD_RADIUS)
 SHAPER_FLANGE_RADIUS = math.hypot(SHAPER_OFFSET[2] - _SHAPER_PAD_Z, SHAPER_PAD_LENGTH / 2) + SHAPER_PAD_RADIUS
 
-BED_X = (0.23, 0.79)
-BED_Y = (-0.35, 0.35)
-BED_FLOOR_Z = 0.0
-BED_RIM_Z = 0.085
-SAND_TOP_Z = 0.064
 MPM_ENTRY = "media"
 MPM_VOXEL_SIZE = 0.009
 MPM_CONTACT_MARGIN = 0.002
 _MPM_CELLS_PER_WORLD = 49_152
 _MPM_LEAVES_PER_WORLD = 768
-_TRAY_WALL_THICKNESS = 0.015
 _SAND_EDGE_INSET = 0.003
 
 
@@ -73,12 +79,13 @@ def _spawn_box(
     path: str,
     size: tuple[float, float, float],
     position: tuple[float, float, float],
-    color: tuple[float, float, float],
+    color: tuple[float, float, float] | None = None,
 ) -> None:
     """Author a box collider without giving it an independent body."""
-    material = sim_utils.PreviewSurfaceCfg(diffuse_color=color, roughness=0.53, metallic=0.0)
+    material = sim_utils.PreviewSurfaceCfg(diffuse_color=color, roughness=0.53) if color is not None else None
     cfg = sim_utils.CuboidCfg(
         size=size,
+        visible=color is not None,
         collision_props=[
             sim_utils.UsdPhysicsCollisionCfg(collision_enabled=True),
             NewtonCollisionCfg(contact_margin=MPM_CONTACT_MARGIN, contact_gap=0.001),
@@ -161,7 +168,7 @@ def _spawn_trays(
     orientation: tuple[float, float, float, float] | None = None,
     **kwargs,
 ) -> Usd.Prim:
-    """Use the same static collision boxes for MJWarp, MPM, and the visualizer."""
+    """Spawn the AUER crate with five static colliders and a visual-only shell."""
 
     # Resolve the clone wrapper after simulation startup so Kit can load its own USD bindings.
     @sim_utils.clone
@@ -172,43 +179,59 @@ def _spawn_trays(
         orientation: tuple[float, float, float, float] | None,
         **kwargs,
     ) -> Usd.Prim:
+        import trimesh  # noqa: PLC0415
+
         base = sim_utils.create_prim(prim_path, translation=translation, orientation=orientation)
-        thickness = _TRAY_WALL_THICKNESS
+        thickness = CRATE_WALL_THICKNESS
         x, y = cfg.bed_x, cfg.bed_y
         floor, rim = cfg.bed_floor_z, cfg.bed_rim_z
-        color = (0.24, 0.31, 0.34)
+        bottom = floor - CRATE_BASE_THICKNESS
         x_min, x_max = min(-0.165, x[0] - thickness), max(0.825, x[1] + thickness)
         y_min, y_max = min(-0.285, y[0] - thickness), max(0.285, y[1] + thickness)
         _spawn_box(
             f"{prim_path}/Bench",
-            (x_max - x_min, y_max - y_min, 0.10),
-            ((x_min + x_max) / 2, (y_min + y_max) / 2, floor - 0.067),
+            (x_max - x_min, y_max - y_min, 0.06),
+            ((x_min + x_max) / 2, (y_min + y_max) / 2, bottom - 0.03),
             (0.15, 0.17, 0.20),
         )
+        if bottom < 0.0:
+            pedestal = sim_utils.CuboidCfg(
+                size=(0.23, 0.24, -bottom),
+                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.15, 0.17, 0.20), roughness=0.7),
+            )
+            pedestal.func(f"{prim_path}/RobotPedestal", pedestal, translation=(0.0, 0.0, bottom / 2))
+
         width, depth = x[1] - x[0], y[1] - y[0]
         cx, cy = (x[0] + x[1]) / 2, (y[0] + y[1]) / 2
-        wall_height = rim - floor + thickness
-        wall_z = rim - wall_height / 2
+        wall_height = rim - bottom
+        wall_z = (rim + bottom) / 2
         _spawn_box(
             f"{prim_path}/BedFloor",
-            (width + 2 * thickness, depth + 2 * thickness, thickness),
-            (cx, cy, floor - thickness / 2),
-            color,
+            (width + 2 * thickness, depth + 2 * thickness, CRATE_BASE_THICKNESS),
+            (cx, cy, floor - CRATE_BASE_THICKNESS / 2),
         )
         for side, edge, sign in (("Near", x[0], -1), ("Far", x[1], 1)):
             _spawn_box(
                 f"{prim_path}/Bed{side}",
                 (thickness, depth + 2 * thickness, wall_height),
                 (edge + sign * thickness / 2, cy, wall_z),
-                color,
             )
         for side, edge, sign in (("Right", y[0], -1), ("Left", y[1], 1)):
             _spawn_box(
                 f"{prim_path}/Bed{side}",
                 (width, thickness, wall_height),
                 (cx, edge + sign * thickness / 2, wall_z),
-                color,
             )
+
+        boxes = crate_visual_boxes(x, y, floor, rim)
+        mesh = trimesh.util.concatenate(
+            [trimesh.creation.box(size).apply_translation(center) for center, size in boxes]
+        )
+        visual = sim_utils.MeshFileCfg(
+            mesh=sim_utils.MeshFileCfg.TrimeshObjectCfg(mesh=mesh),
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=CRATE_COLOR, roughness=0.53),
+        )
+        visual.func(f"{prim_path}/Crate", visual)
         return base
 
     return spawn_one(prim_path, cfg, translation, orientation, **kwargs)
@@ -216,7 +239,7 @@ def _spawn_trays(
 
 @configclass
 class SandTrayCfg(sim_utils.SpawnerCfg):
-    """Tray interior bounds and initial sand level in the workcell frame [m]."""
+    """AUER EG 86/22 HG interior bounds and initial sand level in the workcell frame [m]."""
 
     func = _spawn_trays
     bed_x: tuple[float, float] = BED_X
@@ -422,18 +445,21 @@ def configure_mpm_capacities(cfg: FrankaSandShapeWorkspaceEnvCfg) -> None:
 
     mpm = cfg.sim.physics.solver_cfg.entries[1].solver_cfg
     mpm.voxel_size = sand.voxel_size
+    bed_extents = (
+        trays.bed_x[1] - trays.bed_x[0],
+        trays.bed_y[1] - trays.bed_y[0],
+        trays.bed_rim_z - trays.bed_floor_z,
+    )
     # Scale the measured 6 mm reserve by the bed volume in voxels, including its stencil.
     reference_voxel = 0.006
     scale = math.prod(
         (extent / sand.voxel_size + 2) / (reference_extent / reference_voxel + 2)
-        for extent, reference_extent in (
-            (trays.bed_x[1] - trays.bed_x[0], BED_X[1] - BED_X[0]),
-            (trays.bed_y[1] - trays.bed_y[0], BED_Y[1] - BED_Y[0]),
-            (trays.bed_rim_z - trays.bed_floor_z, BED_RIM_Z - BED_FLOOR_Z),
-        )
+        for extent, reference_extent in zip(bed_extents, (0.56, 0.70, 0.085), strict=True)
     )
+    # The deep fill can occupy the interior densely. Allow four cells on either side for the stencil.
+    cells_per_world = math.prod(math.ceil(extent / sand.voxel_size) + 8 for extent in bed_extents)
     worlds = cfg.scene.num_envs
-    mpm.max_active_cell_count = 16_384 * math.ceil(9 * scale) * worlds
+    mpm.max_active_cell_count = 16_384 * math.ceil(max(9 * scale, cells_per_world / 16_384)) * worlds
     mpm.max_leaf_node_count = 128 * max(3, math.ceil(5 * scale)) * worlds
     mpm.max_lower_node_count = 32 * math.ceil(scale) * worlds
     mpm.max_upper_node_count = 16 * math.ceil(scale) * worlds

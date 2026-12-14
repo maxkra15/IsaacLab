@@ -49,7 +49,9 @@ class StreamedFranka(BoundedFrankaWorkspace):
         flat_path = Path(cfg.flat_state_file)
         if not flat_path.is_file():
             raise FileNotFoundError(
-                f"Prepare the settled tabletop snapshot and set flat_state_file. Missing {flat_path}"
+                f"The settled AUER tray snapshot {flat_path} is missing. Run "
+                "scripts/environments/state_machine/prepare_franka_sand_stroke.py --output <path> "
+                "and set flat_state_file to that path."
             )
         if (cfg.host_bank_file is None) != (cfg.goal_library_file is None):
             raise ValueError("Provide host_bank_file and goal_library_file together for physical reset sampling.")
@@ -62,12 +64,12 @@ class StreamedFranka(BoundedFrankaWorkspace):
         if layout.shape != (8,) or not np.isfinite(layout).all() or (layout[-2:] <= 0).any():
             raise ValueError("Expected a tabletop reset with positive voxel size and particles per cell.")
         voxel, ppc = map(float, layout[-2:])
-        # Select tested tile budgets from the reset density. Explicit capacities take precedence.
+        # Coarser emitters need fewer unique seed sites before the archive restores the actual bed.
         sparse_bed = voxel / ppc > 0.003001
         if cfg.window_particle_capacity is None:
-            cfg.window_particle_capacity = 71_000 if sparse_bed else 100_000
+            cfg.window_particle_capacity = 270_000
         if cfg.footprint_capacity is None:
-            cfg.footprint_capacity = 11_850 if sparse_bed else 66_000
+            cfg.footprint_capacity = 90_000
         cfg.scene.media.spawn.particles_per_cell = ppc
         configure_sand_resolution(cfg, voxel)
         if sparse_bed and cfg.initial_site_limit is not None:

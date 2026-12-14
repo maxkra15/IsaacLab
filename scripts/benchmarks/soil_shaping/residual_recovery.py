@@ -23,7 +23,7 @@ def initial_height(env, *, fuse=False):
     links = env.robot.data.body_link_pose_w.torch[:, env._camera_link_ids, :3]
     links = links - env.scene.env_origins[:, None]
     second, second_valid = visible_surface(
-        env.surface, env._cells, links, env.tool_pose_e, SECONDARY_CAMERA, env.cfg.overhead_camera_fov
+        env.surface_in_tray_frame, env._cells, links, env.tool_pose_e, SECONDARY_CAMERA, env.cfg.overhead_camera_fov
     )
     return torch.where(valid, height, second), valid | second_valid
 

@@ -8,6 +8,7 @@
 from isaaclab.test.utils import DeviceScope, launch_test_simulation, test_devices
 
 from isaaclab_tasks.contrib.franka_sand_shaping.sand_shaping_env_cfg import (
+    MPM_ENTRY,
     FrankaSandShapeWorkspaceEnvCfg,
     configure_sand_resolution,
 )
@@ -33,11 +34,22 @@ def test_streamed_reset_restores_only_the_expired_world(device, tmp_path):
     full_task = "IsaacContrib-Franka-SandShape-Workspace"
     full = parse_env_cfg(full_task, device=device, num_envs=1)
     full.seed = 831
-    full.scene.media.spawn.particles_per_cell = 1
-    configure_sand_resolution(full, 0.006)
+    # The deeper bed needs two samples per voxel edge to leave quiet columns eligible for archiving.
+    full.scene.media.spawn.particles_per_cell = 2
+    configure_sand_resolution(full, 0.009)
     with gym.make(full_task, cfg=full) as reference:
         reference.reset(seed=831)
         flat = reference.unwrapped.get_shape_reset_snapshot()
+    # Give the surviving world a measurable change without relying on drift in settled sand.
+    tray = full.scene.trays.spawn
+    x, y, z = flat["particles"][:, :3].T
+    moving = (
+        (np.abs(x - sum(tray.bed_x) / 2) < 0.02)
+        & (np.abs(y - sum(tray.bed_y) / 2) < 0.02)
+        & (z > tray.sand_top_z - 0.01)
+    )
+    assert moving.any()
+    flat["particles"][moving, 5] = 0.4
     source = tmp_path / "flat.npz"
     np.savez(source, **flat)
 
@@ -46,9 +58,15 @@ def test_streamed_reset_restores_only_the_expired_world(device, tmp_path):
     cfg.seed = 831
     cfg.flat_state_file = str(source)
     cfg.footprint_capacity = 12_000
-    # Coarser grains leave gaps in the 6 mm height columns and keep much of the bed live.
+    # Allow all particles to be live so paging capacity does not interfere with the reset isolation check.
     cfg.window_particle_capacity = len(flat["particles"])
-    cfg.sparse_reserve_per_world = (147_456, 1024, 64, 32)
+    reference_mpm = next(entry.solver_cfg for entry in full.sim.physics.solver_cfg.entries if entry.name == MPM_ENTRY)
+    cfg.sparse_reserve_per_world = (
+        reference_mpm.max_active_cell_count,
+        reference_mpm.max_leaf_node_count,
+        reference_mpm.max_lower_node_count,
+        reference_mpm.max_upper_node_count,
+    )
     cfg.initial_site_limit = 512
     with gym.make(task, cfg=cfg) as game:
         env = game.unwrapped

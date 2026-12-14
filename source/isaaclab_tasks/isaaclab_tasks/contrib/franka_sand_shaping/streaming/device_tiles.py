@@ -7,6 +7,8 @@
 
 import warp as wp
 
+from ..crate_geometry import BED_X, BED_Y
+
 # Extend the finite tray atlas in all four directions for escaped material and supporting neighbors.
 X0 = wp.constant(-32)
 Y0 = wp.constant(-40)
@@ -15,6 +17,15 @@ NY = wp.constant(144)
 NT = wp.constant(18432)
 NC = wp.constant(73728)
 WIDTH = wp.constant(32)
+DEPTH_ROWS = wp.constant(56)
+DEPTH_COLUMNS = wp.constant(64)
+DEPTH_PIXELS = wp.constant(DEPTH_ROWS * DEPTH_COLUMNS)
+_BED_X0 = wp.constant(BED_X[0])
+_BED_Y0 = wp.constant(BED_Y[0])
+_BED_WIDTH = wp.constant(BED_X[1] - BED_X[0])
+_BED_LENGTH = wp.constant(BED_Y[1] - BED_Y[0])
+_SAMPLE_WIDTH = wp.constant(_BED_WIDTH / DEPTH_COLUMNS)
+_SAMPLE_LENGTH = wp.constant(_BED_LENGTH / DEPTH_ROWS)
 
 
 @wp.struct
@@ -99,7 +110,7 @@ def coordinate(x: float, origin: wp.float64):
 
 @wp.func
 def cell(q: wp.vec3):
-    return wp.vec2i(coordinate(q[0], wp.float64(0.23)), coordinate(q[1], wp.float64(-0.35)))
+    return wp.vec2i(coordinate(q[0], wp.float64(_BED_X0)), coordinate(q[1], wp.float64(_BED_Y0)))
 
 
 @wp.func
@@ -174,7 +185,7 @@ def restored_pos(c: int, n: int, rank: int, top: float, floor: float, radius: fl
     z = top
     if n > 1:
         z = wp.lerp(wp.min(top, floor + radius), top, float(rank) / float(n - 1))
-    return wp.vec3(0.23 + (float(x) + ox) * 0.006, -0.35 + (float(y) + oy) * 0.006, z)
+    return wp.vec3(_BED_X0 + (float(x) + ox) * 0.006, _BED_Y0 + (float(y) + oy) * 0.006, z)
 
 
 @wp.func
@@ -186,13 +197,19 @@ def column_xy(c: int):
 
 @wp.func
 def first_sample(c: wp.vec2i):
-    # A 6 mm column spans at most two samples per axis on the 8.75 x 12.5 mm sensor grid.
-    return wp.vec2i(int(wp.floor(float(c[0] * 24) / 35.0)), int(wp.floor(float(c[1] * 12) / 25.0)))
+    # A 6 mm column intersects at most two samples per axis on the sensor grid.
+    return wp.vec2i(
+        int(wp.floor(float(c[0]) * 0.006 / _SAMPLE_WIDTH)),
+        int(wp.floor(float(c[1]) * 0.006 / _SAMPLE_LENGTH)),
+    )
 
 
 @wp.func
 def sensor_sample(q: wp.vec3):
-    return wp.vec2i(int(wp.floor((q[0] - 0.23) * 64.0 / 0.56)), int(wp.floor((q[1] + 0.35) * 56.0 / 0.70)))
+    return wp.vec2i(
+        int(wp.floor((q[0] - _BED_X0) * float(DEPTH_COLUMNS) / _BED_WIDTH)),
+        int(wp.floor((q[1] - _BED_Y0) * float(DEPTH_ROWS) / _BED_LENGTH)),
+    )
 
 
 @wp.func
@@ -206,17 +223,17 @@ def restored_stratum(index: int, rank: int, n: int, low: float, high: float):
     # Keep restored positions inside the intersection while preserving its observed height range.
     c = column_xy(index / 8)
     pixel = first_sample(c) + wp.vec2i(index & 1, (index / 2) & 1)
-    x0 = wp.max(float(c[0]) * 0.006, float(pixel[0]) * 0.00875)
-    y0 = wp.max(float(c[1]) * 0.006, float(pixel[1]) * 0.0125)
-    x1 = wp.min(float(c[0] + 1) * 0.006, float(pixel[0] + 1) * 0.00875)
-    y1 = wp.min(float(c[1] + 1) * 0.006, float(pixel[1] + 1) * 0.0125)
+    x0 = wp.max(float(c[0]) * 0.006, float(pixel[0]) * _SAMPLE_WIDTH)
+    y0 = wp.max(float(c[1]) * 0.006, float(pixel[1]) * _SAMPLE_LENGTH)
+    x1 = wp.min(float(c[0] + 1) * 0.006, float(pixel[0] + 1) * _SAMPLE_WIDTH)
+    y1 = wp.min(float(c[1] + 1) * 0.006, float(pixel[1] + 1) * _SAMPLE_LENGTH)
     h = wp.uint32(index) * wp.uint32(-2048144777) + wp.uint32(rank) * wp.uint32(-1028477379)
     ox = 0.10 + 0.80 * (float(h % wp.uint32(997)) / 997.0)
     oy = 0.10 + 0.80 * (float(h % wp.uint32(991)) / 991.0)
     z = high
     if n > 1:
         z = wp.lerp(low, high, float(rank) / float(n - 1))
-    return wp.vec3(0.23 + wp.lerp(x0, x1, ox), -0.35 + wp.lerp(y0, y1, oy), z)
+    return wp.vec3(_BED_X0 + wp.lerp(x0, x1, ox), _BED_Y0 + wp.lerp(y0, y1, oy), z)
 
 
 @wp.kernel(enable_backward=False)
@@ -591,12 +608,12 @@ def archive_surface(
                 coord = first_sample(column_xy(b / 8)) + wp.vec2i(b & 1, (b / 2) & 1)
                 ix = coord[0]
                 iy = coord[1]
-                inside = ix >= 0 and ix < 64 and iy >= 0 and iy < 56
+                inside = ix >= 0 and ix < DEPTH_COLUMNS and iy >= 0 and iy < DEPTH_ROWS
                 if not inside:
                     wp.atomic_add(spill, w, float(count))
-                pixel = wp.clamp(iy, 0, 55) * 64 + wp.clamp(ix, 0, 63)
+                pixel = wp.clamp(iy, 0, DEPTH_ROWS - 1) * DEPTH_COLUMNS + wp.clamp(ix, 0, DEPTH_COLUMNS - 1)
                 if not inside or (k & 4) != 0:
-                    pixel += 3584
+                    pixel += DEPTH_PIXELS
                 wp.atomic_max(far, w, pixel, wp.max(0.0, a.strata_high[w, b] + p.radius - p.floor))
     else:
         for j in range(4):
@@ -605,14 +622,15 @@ def archive_surface(
             top = a.tops[w, c]
             for rank in range(n):
                 pos = restored_pos(c, n, rank, top, p.floor, p.radius)
-                ix = int(wp.floor((pos[0] - 0.23) * 64.0 / 0.56))
-                iy = int(wp.floor((pos[1] + 0.35) * 56.0 / 0.70))
-                inside = ix >= 0 and ix < 64 and iy >= 0 and iy < 56
-                pixel = wp.clamp(iy, 0, 55) * 64 + wp.clamp(ix, 0, 63)
+                coord = sensor_sample(pos)
+                ix = coord[0]
+                iy = coord[1]
+                inside = ix >= 0 and ix < DEPTH_COLUMNS and iy >= 0 and iy < DEPTH_ROWS
+                pixel = wp.clamp(iy, 0, DEPTH_ROWS - 1) * DEPTH_COLUMNS + wp.clamp(ix, 0, DEPTH_COLUMNS - 1)
                 if not inside:
                     wp.atomic_add(spill, w, 1.0)
                 if not inside or pos[2] >= p.ceiling:
-                    pixel += 3584
+                    pixel += DEPTH_PIXELS
                 wp.atomic_max(far, w, pixel, wp.max(0.0, pos[2] + p.radius - p.floor))
 
 

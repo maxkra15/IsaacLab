@@ -32,7 +32,7 @@ def collect(game, target, references, qualified):
     """Record pre-action state on each physical transition and discard prematurely ended routes."""
     env = game.unwrapped
     # Keep measured requests as student input while disabling success autoreset during demonstration playback.
-    assign(env, env.surface + 0.10)
+    assign(env, env.surface_in_tray_frame + 0.10)
     frames = []
     valid = qualified.clone()
     for reference in references.unbind(1):
@@ -170,7 +170,8 @@ def main():
             n = min(batch, len(case_ids) - i)
             indices = i + torch.arange(batch, device=env.device).clamp_max(n - 1)
             game.reset()
-            target = env.surface + goal[indices]
+            initial = env.surface_in_tray_frame
+            target = initial + goal[indices]
             with env.validate_rollouts(32) if args.model == "MPM" else nullcontext():
                 if args.record:
                     frames, valid = collect(game, target, q[indices], qualified[indices])
@@ -182,7 +183,7 @@ def main():
                 else:
                     assign(env, target)
                     if first is not None:
-                        env.shape_task.set_pass_reference(env.surface, env.surface + first[indices], target)
+                        env.shape_task.set_pass_reference(initial, initial + first[indices], target)
                     part = {key: value[:n] for key, value in evaluate(game, model, target).items()}
             for key, value in part.items():
                 outputs.setdefault(key, []).append(value.cpu())

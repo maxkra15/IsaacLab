@@ -20,7 +20,7 @@ from isaaclab_newton.physics import reset_mpm_solver_state
 from isaaclab.app import launch_simulation
 
 from isaaclab_tasks.contrib.franka_sand_shaping.sand_shaping_env_cfg import configure_sand_resolution
-from isaaclab_tasks.contrib.franka_sand_shaping.shape_reset_bank import MPM_SNAPSHOT_FIELDS
+from isaaclab_tasks.contrib.franka_sand_shaping.shape_reset_bank import MPM_SNAPSHOT_FIELDS, bed_layout
 from isaaclab_tasks.contrib.franka_sand_shaping.streaming.env import BoundedFrankaWorkspace
 from isaaclab_tasks.contrib.franka_sand_shaping.streaming.gpu_window import GpuWindow
 from isaaclab_tasks.contrib.franka_sand_shaping.streaming.substrate import WindowSpec, install_window
@@ -59,7 +59,7 @@ def main():
     """Measure synchronized control throughput after the fixed replay warmup."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("full", "stream"), required=True)
-    parser.add_argument("--flat-state", type=Path, default=Path("datasets/franka_sand_stroke/flat.npz"))
+    parser.add_argument("--flat-state", type=Path, default=Path("datasets/franka_auer_crate/flat.npz"))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--surface-output", type=Path, help="Save the initial and final tray height fields in meters.")
     args = parser.parse_args()
@@ -78,12 +78,11 @@ def main():
         raise ValueError("The reference stroke requires non-hardening sand.")
     material.hardening_rate = material.softening_rate = 0.0
     with np.load(args.flat_state, allow_pickle=False) as state:
-        if state["particles"].shape != (901_320, 6):
-            raise ValueError("Prepare the reference bed with a 6 mm grid and two samples per cell axis.")
+        if not np.allclose(state["bed_layout"], bed_layout(cfg)):
+            raise ValueError("Prepare the current crate snapshot on a 6 mm grid with two samples per cell axis.")
     tape = np.loadtxt(_TAPE, dtype=np.float32, delimiter=",")
-    spec = WindowSpec(100_000, args.flat_state)
     if args.mode == "stream":
-        cfg.sparse_reserve_per_world = (16_384, 1_024, 32, 16)
+        spec = WindowSpec(cfg.window_particle_capacity, args.flat_state)
         install_window(cfg, spec)
 
     with launch_simulation(cfg, {"headless": True, "visualizer": "none"}), torch.inference_mode():
@@ -95,7 +94,7 @@ def main():
             if args.mode == "full":
                 restore_full_bed(env, args.flat_state)
             else:
-                window = GpuWindow(env, spec, footprint_capacity=66_000)
+                window = GpuWindow(env, spec, footprint_capacity=cfg.footprint_capacity)
             if args.surface_output:
                 initial_surface = env.surface[0].clone()
             actions = torch.as_tensor(tape, device=env.device)

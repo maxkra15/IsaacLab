@@ -20,7 +20,6 @@ class FrankaStreamShapeEnvCfg(FrankaSandStrokeEnvCfg):
     """Use attainable short goals and compositional targets with a common finite-horizon objective."""
 
     observation_space = SoilShapeTask.observation_size((28, 32))
-    flat_state_file: str = "datasets/franka_soil_shape/flat_6mm_2ppc.npz"
     window_particle_capacity = None
     footprint_capacity = None
     sparse_reserve_per_world = (65_536, 2_048, 128, 64)
@@ -69,7 +68,9 @@ class StreamedSoilShapeEnv(StreamedFranka):
         self._map_graphs = {}
         self._map_tip = self.tool_pose_e.clone()
         self._map_reward = self.surface.new_zeros(self.num_envs)
-        self.shape_task.reset(torch.arange(self.num_envs, device=self.device), self.surface, self.tool_pose_e[:, :2])
+        self.shape_task.reset(
+            torch.arange(self.num_envs, device=self.device), self.surface_in_tray_frame, self.tool_pose_e[:, :2]
+        )
 
     def _log_shape_reset(self, env_ids):
         # This task records final whole-bed metrics before resetting physical state.
@@ -82,7 +83,7 @@ class StreamedSoilShapeEnv(StreamedFranka):
     def _reset_idx(self, env_ids):
         super()._reset_idx(env_ids)
         if hasattr(self, "shape_task"):
-            self.shape_task.reset(env_ids, self.surface, self.tool_pose_e[:, :2])
+            self.shape_task.reset(env_ids, self.surface_in_tray_frame, self.tool_pose_e[:, :2])
 
     def _get_observations(self):
         if not hasattr(self, "shape_task"):
@@ -95,7 +96,7 @@ class StreamedSoilShapeEnv(StreamedFranka):
         settled = self._shape_surface_motion <= 0.0015
         invalid = self._invalid | (self._outside_bed_mass > 0.025)
         timeout = self.episode_length_buf >= self.max_episode_length
-        reward, success = self.shape_task.advance(self.surface, clear, settled, invalid, timeout)
+        reward, success = self.shape_task.advance(self.surface_in_tray_frame, clear, settled, invalid, timeout)
         self._shape_success.copy_(success)
         metrics = self.shape_task.metrics(success, self.shape_task.invalid)
         return reward, success | self.shape_task.invalid, timeout, metrics

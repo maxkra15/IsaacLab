@@ -39,7 +39,7 @@ def configure(task, args):
 def rollout(game, commands, present=None):
     env = game.unwrapped
     game.reset()
-    start = env.surface.clone()
+    start = env.surface_in_tray_frame.clone()
     ids = torch.arange(env.num_envs, device=env.device)
     # The physical comparison scores the common final settled surface. Capture
     # every controller's full rollout under the same horizon.
@@ -57,12 +57,13 @@ def rollout(game, commands, present=None):
     for begin in range(0, 128, 16):
         with env.validate_rollouts(16):
             for tick in range(begin, begin + 16):
-                previous = env.surface.clone()
+                previous = env.surface_in_tray_frame.clone()
                 _, _, abort, timeout, _ = game.step(command(tick))
                 invalid |= timeout | abort
     clear = env._shaper_clearance(env.tool_pose_e) > 0.004
-    settled = (env.surface - previous).abs().amax((1, 2)) <= 0.0015
-    return start, env.surface.clone(), invalid, clear, settled
+    final = env.surface_in_tray_frame
+    settled = (final - previous).abs().amax((1, 2)) <= 0.0015
+    return start, final.clone(), invalid, clear, settled
 
 
 def main(args):

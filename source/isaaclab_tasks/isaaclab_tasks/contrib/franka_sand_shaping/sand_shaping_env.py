@@ -93,6 +93,11 @@ class FrankaShaperArm:
         )
         return torch.cat((position, rotation), dim=-1)
 
+    @property
+    def surface_in_tray_frame(self) -> torch.Tensor:
+        """Surface Z values in the same frame as the tool and overhead camera."""
+        return self.surface
+
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         if not self.cfg.absolute_joint_positions:
             actions = actions.clamp(-1.0, 1.0)
@@ -132,7 +137,7 @@ class FrankaShaperArm:
             raise ValueError("Set overhead_camera_position to request a partially observed surface.")
         links = self.robot.data.body_link_pose_w.torch[:, self._camera_link_ids, :3] - self.scene.env_origins[:, None]
         return visible_surface(
-            self.surface,
+            self.surface_in_tray_frame,
             self._cells,
             links,
             self.tool_pose_e if tip is None else tip,
@@ -170,7 +175,7 @@ class FrankaShaperArm:
         )
         return {
             "policy": self.shape_task.observations(
-                self.surface,
+                self.surface_in_tray_frame,
                 joints,
                 velocity,
                 feedback,
@@ -235,6 +240,10 @@ class FrankaSandShapeEnv(FrankaShaperArm, DirectRLEnv):
     """
 
     cfg: FrankaSandShapeWorkspaceEnvCfg
+
+    @property
+    def surface_in_tray_frame(self) -> torch.Tensor:
+        return self.surface + self._bed_floor_z
 
     def _configure_mpm(self) -> None:
         configure_mpm_capacities(self.cfg)

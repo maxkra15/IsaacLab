@@ -165,6 +165,9 @@ class FrankaHeightFieldEnv(FrankaShaperArm, DirectRLEnv):
                     raise ValueError("The height-field start must describe the same tabletop geometry.")
                 key = "surface" if "surface" in data else "flat_surface"
                 raw = torch.as_tensor(data[key], device=self.device)
+                # Native MPM snapshots store column height above the crate floor.
+                if "particles" in data:
+                    raw = raw + self._bed_floor_z
                 if raw.shape != (h, w) or not torch.isfinite(raw).all() or (raw < self._bed_floor_z).any():
                     raise ValueError("Expected the canonical tabletop surface in metres on the observation grid.")
                 self._initial_surface.copy_(raw)

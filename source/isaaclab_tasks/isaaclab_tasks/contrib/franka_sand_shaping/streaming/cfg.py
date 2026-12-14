@@ -16,7 +16,7 @@ class FrankaSandStrokeEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
 
     observation_space = 74
     episode_length_s = 8.0
-    flat_state_file: str = "datasets/franka_sand_stroke/flat.npz"
+    flat_state_file: str = "datasets/franka_auer_crate/flat.npz"
     """Settled full-bed material and arm snapshot used to initialize each bounded particle pool."""
     host_bank_file: str | None = None
     """Optional host NPZ of physical reset states paired with the staged goal library."""
@@ -33,4 +33,4 @@ class FrankaSandStrokeEnvCfg(FrankaSandShapeWorkspaceEnvCfg):
     skip_mpm_proxy_broadphase: bool = True
     initial_site_limit: int | None = 60_000
     """Maximum unique emitter sites needed before the first physical snapshot is restored."""
-    sparse_reserve_per_world: tuple[int, int, int, int] = (32_768, 1_024, 64, 32)
+    sparse_reserve_per_world: tuple[int, int, int, int] = (65_536, 2_048, 128, 64)

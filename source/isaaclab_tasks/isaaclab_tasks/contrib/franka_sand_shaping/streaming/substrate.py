@@ -15,9 +15,11 @@ from isaaclab_newton.sim.spawners.mpm.mpm import _grid_parameters, spawn_mpm_par
 
 from isaaclab.utils import configclass
 
+from ..crate_geometry import BED_FLOOR_Z, BED_X, BED_Y, SAND_TOP_Z
 from ..shape_reset_bank import bed_layout
+from .device_tiles import DEPTH_COLUMNS, DEPTH_PIXELS, DEPTH_ROWS
 
-ORIGIN = np.array([0.23, -0.35], dtype=np.float64)
+ORIGIN = np.array([BED_X[0], BED_Y[0]], dtype=np.float64)
 TILE = 0.012
 STRIDE = 8192
 FIELDS = (
@@ -71,14 +73,14 @@ def _summary(xyz, radius):
     if not len(xyz):
         return np.array([], dtype=np.int64), np.array([], dtype=np.float32), 0
     xy, z = xyz[:, :2], xyz[:, 2]
-    ix = np.floor((xy[:, 0] - 0.23) * 64 / 0.56).astype(np.int64)
-    iy = np.floor((xy[:, 1] + 0.35) * 56 / 0.70).astype(np.int64)
-    inside = (ix >= 0) & (ix < 64) & (iy >= 0) & (iy < 56)
-    valid = inside & np.isfinite(z) & (z < 0.114)
-    key = iy.clip(0, 55) * 64 + ix.clip(0, 63) + (~valid) * 3584
+    ix = np.floor((xy[:, 0] - BED_X[0]) * DEPTH_COLUMNS / (BED_X[1] - BED_X[0])).astype(np.int64)
+    iy = np.floor((xy[:, 1] - BED_Y[0]) * DEPTH_ROWS / (BED_Y[1] - BED_Y[0])).astype(np.int64)
+    inside = (ix >= 0) & (ix < DEPTH_COLUMNS) & (iy >= 0) & (iy < DEPTH_ROWS)
+    valid = inside & np.isfinite(z) & (z < SAND_TOP_Z + 0.05)
+    key = iy.clip(0, DEPTH_ROWS - 1) * DEPTH_COLUMNS + ix.clip(0, DEPTH_COLUMNS - 1) + (~valid) * DEPTH_PIXELS
     unique, inv = np.unique(key, return_inverse=True)
     tops = np.zeros(len(unique), dtype=np.float32)
-    np.maximum.at(tops, inv.reshape(-1), np.maximum(z + radius, 0))
+    np.maximum.at(tops, inv.reshape(-1), np.maximum(z + radius - BED_FLOOR_Z, 0))
     return unique, tops, np.count_nonzero(~inside)
 
 
@@ -111,7 +113,7 @@ class Substrate:
 
 def _spawn_pool(prim_path, cfg, translation=None, orientation=None, **kwargs):
     """Author a bounded set of real slots at the original full bed's grain mass and radius."""
-    _, dimensions, spacing, mass, radius, _ = _grid_parameters(cfg)
+    first_particle, dimensions, spacing, mass, radius, _ = _grid_parameters(cfg)
     sites = cfg.capacity if cfg.initial_site_limit is None else cfg.initial_site_limit
     if not 1 <= sites <= cfg.capacity:
         raise ValueError("The initial seed site limit must be between one and the physical particle capacity.")
@@ -121,7 +123,7 @@ def _spawn_pool(prim_path, cfg, translation=None, orientation=None, **kwargs):
         # Only the constructor sees repeated sites. The terrain archive restores every lane before the first action.
         lane %= sites
     indices = np.column_stack(((lane // dimensions[2]) % width, lane // dimensions[2] // width, lane % dimensions[2]))
-    positions = (indices * spacing + np.array([0.43, -0.12, 0.002])).astype(np.float32)
+    positions = (indices * spacing + np.array([0.43, -0.12, first_particle[2]])).astype(np.float32)
     params = {
         f.name: getattr(cfg, f.name)
         for f in fields(MPMPointsCfg)
@@ -145,15 +147,21 @@ def install_window(cfg, spec):
     source = cfg.scene.media.spawn
     if cfg.training_mpm_mode != "full" or cfg.streaming_capacity or spec.capacity < 1:
         raise ValueError("The bounded tabletop requires full PIC physics and a positive native slot count.")
+    expected_layout = bed_layout(cfg)
+    if tuple(cfg.heightmap_shape) != (DEPTH_ROWS // 2, DEPTH_COLUMNS // 2) or not np.allclose(
+        expected_layout[:6], (*BED_X, *BED_Y, BED_FLOOR_Z, SAND_TOP_Z)
+    ):
+        raise ValueError("The archive requires the canonical AUER tray geometry and a 28 by 32 height map.")
     with np.load(spec.snapshot_path, allow_pickle=False) as flat:
         layout = flat["bed_layout"]
         _, _, _, mass, radius, _ = _grid_parameters(source)
-        if layout.shape != (8,) or not np.allclose(layout, bed_layout(cfg), rtol=1e-6, atol=0):
-            raise ValueError("The reset must match the native tray geometry and MPM discretization.")
+        if layout.shape != (8,) or not np.allclose(layout, expected_layout, rtol=1e-6, atol=0):
+            raise ValueError(
+                f"The snapshot {spec.snapshot_path} does not match the AUER tray geometry and MPM discretization. "
+                "Regenerate it with scripts/environments/state_machine/prepare_franka_sand_stroke.py."
+            )
         if not np.allclose([flat["grain_mass_kg"], flat["particle_radius_m"]], [mass, radius], rtol=2e-5, atol=0):
             raise ValueError("The flat reset and native grain mass and radius must match.")
-    if tuple(cfg.heightmap_shape) != (28, 32) or not np.allclose(layout[:6], [0.23, 0.79, -0.35, 0.35, 0, 0.064]):
-        raise ValueError("The archive requires the 0.56 by 0.70 m tabletop and its 28 by 32 height map.")
     values = {f.name: getattr(source, f.name) for f in fields(source) if f.init and f.name not in {"func", "capacity"}}
     cfg.scene.media.spawn = BoundedSoilGridCfg(
         **values, capacity=spec.capacity, initial_site_limit=cfg.initial_site_limit

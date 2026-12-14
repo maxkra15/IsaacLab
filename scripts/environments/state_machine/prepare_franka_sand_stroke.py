@@ -22,7 +22,7 @@ from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
 def main():
     """Prepare a single flat bed with the fully active MPM solver."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("datasets/franka_sand_stroke/flat.npz"))
+    parser.add_argument("--output", type=Path, default=Path("datasets/franka_auer_crate/flat.npz"))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--voxel-size", type=float, default=0.006, help="MPM grid spacing in meters.")
     parser.add_argument("--particles-per-cell", type=float, default=2.0, help="Samples per grid cell along each axis.")

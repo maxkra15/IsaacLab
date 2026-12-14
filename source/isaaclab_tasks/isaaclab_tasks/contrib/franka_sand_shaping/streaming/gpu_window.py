@@ -245,7 +245,9 @@ class GpuWindow:
         p.radius = self.radius
         p.floor = self.env._bed_floor_z
         p.ceiling = self.env._sand_top_z + 0.05
-        occupancy = self.reference_particle_count * TILE * TILE / (0.56 * 0.70)
+        bed_x, bed_y = self.env._bed_x, self.env._bed_y
+        bed_area = (bed_x[1] - bed_x[0]) * (bed_y[1] - bed_y[0])
+        occupancy = self.reference_particle_count * TILE * TILE / bed_area
         p.side = max(3, int(math.sqrt(0.86 * self.footprint_capacity / occupancy)))
         p.kind, p.key, p.change, p.free = (zeros(dims) for _ in range(4))
         p.linger = zeros(dims)
@@ -348,7 +350,7 @@ class GpuWindow:
                 self.volume,
             ],
         )
-        run(d.clear_surface, (worlds, 7168), [a, self._far, self._far_spill])
+        run(d.clear_surface, (worlds, 2 * d.DEPTH_PIXELS), [a, self._far, self._far_spill])
         run(d.archive_surface, tiles, [p, a, src, self._far, self._far_spill])
         run(d.finish, worlds, [a])
 

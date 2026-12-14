@@ -80,7 +80,7 @@ def main():
         with torch.inference_mode():
             for first in range(0, args.cases, n):
                 game.reset(seed=args.seed)
-                env.shape_task.reset(ids, env.surface, env.tool_pose_e[:, :2], case_ids=ids + first)
+                env.shape_task.reset(ids, env.surface_in_tray_frame, env.tool_pose_e[:, :2], case_ids=ids + first)
                 obs = TensorDict(env._get_observations(), batch_size=[n])
                 finished = torch.zeros(n, dtype=torch.bool, device=args.device)
                 final = torch.zeros((n, 6), device=args.device)
