@@ -61,28 +61,45 @@ def main():
     parser.add_argument("--mode", choices=("full", "stream"), required=True)
     parser.add_argument("--flat-state", type=Path, default=Path("datasets/franka_auer_crate/flat.npz"))
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--particle-capacity", type=int, help="Override the streaming particle pool size.")
+    parser.add_argument("--footprint-capacity", type=int, help="Override the streaming patch particle budget.")
+    parser.add_argument("--active-cell-capacity", type=int, help="Override the streaming sparse active-cell reserve.")
     parser.add_argument("--surface-output", type=Path, help="Save the initial and final tray height fields in meters.")
     args = parser.parse_args()
+    overrides = (args.particle_capacity, args.footprint_capacity, args.active_cell_capacity)
+    if any(value is not None for value in overrides) and (
+        args.mode != "stream" or any(value is not None and value <= 0 for value in overrides)
+    ):
+        parser.error("Streaming capacity overrides require --mode stream and positive values.")
 
     full_task = "IsaacContrib-Franka-SandShape-Workspace"
     cfg_task = full_task if args.mode == "full" else "IsaacContrib-Franka-SandStroke-GpuWindow"
     cfg = parse_env_cfg(cfg_task, device=args.device, num_envs=1)
-    configure_sand_resolution(cfg, 0.006)
+    with np.load(args.flat_state, allow_pickle=False) as state:
+        layout = state["bed_layout"]
+    if layout.shape != (8,) or not np.isfinite(layout).all() or (layout[-2:] <= 0).any():
+        raise ValueError("The flat snapshot must specify a finite bed layout and positive MPM resolution.")
+    voxel, samples_per_edge = map(float, layout[-2:])
+    cfg.scene.media.spawn.particles_per_cell = samples_per_edge
+    configure_sand_resolution(cfg, voxel)
+    if not np.allclose(layout, bed_layout(cfg)):
+        raise ValueError("The flat snapshot must use the configured crate geometry.")
     cfg.seed = 831
     cfg.episode_length_s = 45.0
     cfg.goal_curriculum_level = 0
     cfg.terminate_on_success = False
     cfg.training_mpm_mode = "full"
+    cfg.settle_time = 0.0
     material = cfg.scene.media.spawn.material
     if material.hardening != 0:
         raise ValueError("The reference stroke requires non-hardening sand.")
     material.hardening_rate = material.softening_rate = 0.0
-    with np.load(args.flat_state, allow_pickle=False) as state:
-        if not np.allclose(state["bed_layout"], bed_layout(cfg)):
-            raise ValueError("Prepare the current crate snapshot on a 6 mm grid with two samples per cell axis.")
     tape = np.loadtxt(_TAPE, dtype=np.float32, delimiter=",")
     if args.mode == "stream":
-        spec = WindowSpec(cfg.window_particle_capacity, args.flat_state)
+        spec = WindowSpec(args.particle_capacity or cfg.window_particle_capacity, args.flat_state)
+        footprint = args.footprint_capacity or cfg.footprint_capacity
+        if args.active_cell_capacity is not None:
+            cfg.sparse_reserve_per_world = (args.active_cell_capacity, *cfg.sparse_reserve_per_world[1:])
         install_window(cfg, spec)
 
     with launch_simulation(cfg, {"headless": True, "visualizer": "none"}), torch.inference_mode():
@@ -94,9 +111,10 @@ def main():
             if args.mode == "full":
                 restore_full_bed(env, args.flat_state)
             else:
-                window = GpuWindow(env, spec, footprint_capacity=cfg.footprint_capacity)
+                window = GpuWindow(env, spec, footprint_capacity=footprint)
+            initial_outside_bed_mass = env._outside_bed_mass.item()
             if args.surface_output:
-                initial_surface = env.surface[0].clone()
+                initial_surface = env.surface_in_tray_frame[0].clone()
             actions = torch.as_tensor(tape, device=env.device)
             invalid = torch.zeros(1, dtype=torch.bool, device=env.device)
             for index, action in enumerate(actions):
@@ -112,15 +130,24 @@ def main():
             env._mpm.check_sparse_grid_rebuild_status()
             if invalid.any() or not torch.isfinite(obs["policy"]).all() or not torch.isfinite(reward).all():
                 raise RuntimeError("The replay reset prematurely or ended with a nonfinite observation or reward.")
+            with args.flat_state.open("rb") as snapshot:
+                flat_sha256 = hashlib.file_digest(snapshot, "sha256").hexdigest()
             summary = {
                 "mode": args.mode,
                 "gpu": torch.cuda.get_device_name(env.device),
+                "newton_version": newton.__version__,
                 "particle_slots": env.media.particles_per_object,
+                "voxel_size_m": voxel,
+                "samples_per_voxel_edge": samples_per_edge,
+                "active_cell_capacity": env._mpm.max_active_cell_count,
                 "physics_steps_per_control": cfg.decimation,
+                "flat_state_sha256": flat_sha256,
                 "actions_sha256": hashlib.sha256(tape.tobytes()).hexdigest(),
                 "warmup_controls": _WARMUP,
                 "timed_controls": len(tape) - _WARMUP,
                 "control_steps_per_second": (len(tape) - _WARMUP) / elapsed,
+                "initial_outside_bed_mass_g": 1000.0 * initial_outside_bed_mass,
+                "outside_bed_mass_g": 1000.0 * env._outside_bed_mass.item(),
             }
             if window is not None:
                 summary["window"] = window.stats()
@@ -129,7 +156,7 @@ def main():
                 np.savez_compressed(
                     args.surface_output,
                     initial=initial_surface.cpu().numpy(),
-                    final=env.surface[0].cpu().numpy(),
+                    final=env.surface_in_tray_frame[0].cpu().numpy(),
                     cell_xy=env._cells.cpu().numpy(),
                 )
             print(json.dumps(summary, indent=2, allow_nan=False))
