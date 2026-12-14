@@ -1,33 +1,46 @@
 # Franka soil manipulation
 
-A Panda with a flange-mounted tool redistributes sand in one AUER crate. The policy observes seven arm joint positions, velocities and last servo targets, the tool pose, and measured and requested surface depths on the same 28 × 32 grid. Its seven actions apply bounded joint-position offsets relative to the measured angles. The task uses one control per four physics steps, at 30 Hz.
+A Panda redistributes sand in one AUER crate. One state policy receives seven measured joint angles, joint velocities, previous servo targets, the tool pose, and the current and requested soil depths on a shared 28 × 32 grid. It outputs seven bounded joint offsets relative to the measured angles at 30 Hz, with four physics steps per action. Only the critic also observes episode time, initial error and progress.
 
-The episode succeeds when the surface meets the cut-and-fill tolerance relative to its reset state, the tool is clear, and the surface has settled. The terminal reward is one. The progress term is a bounded surface-error potential. PPO and the potential both discount by 0.99, and the potential is zero at both episode boundaries. The terminal score is the benchmark metric.
+Completion requires at least 55% error reduction over the tray and in both the cut and fill regions, a clear tool and a settled surface. Completion pays one. At timeout, a valid, released and settled partial result with at least 2 mm of local change earns `env.partial_reward` times the positive fraction of whole-tray error removed. Set this weight to zero for the sparse baseline. A discounted potential with zero boundary values redistributes credit within the episode. Reversing and repeating a cut earns no extra terminal credit.
 
 ## State teacher
 
-Prepare an AUER flat snapshot with `scripts/environments/state_machine/prepare_franka_sand_stroke.py` using the project’s CUDA Newton and Warp environment. Then collect still start states from measured analytical trajectories and train the state teacher.
+Prepare a settled AUER snapshot with `scripts/environments/state_machine/prepare_franka_sand_stroke.py` in the CUDA Newton and Warp environment. Collect opposing short requests from the same stationary pose just above a flat bed. The collector replays each trajectory in the analytical environment and keeps pairs only when the requested motion succeeds and holding still or replaying the opposite motion fails. Keep the evaluation bank separate.
 
 ```sh
 bed=datasets/franka_auer_crate/flat.npz
-bank=datasets/franka_auer_crate/teacher_resets.npz
-uv run --no-sync python scripts/benchmarks/soil_shaping/collect_mdp2_resets.py \
-  --flat-state "$bed" --output "$bank"
+tools=scripts/benchmarks/soil_shaping
+uv run --no-sync python "$tools/collect_mdp2_resets.py" --flat-state "$bed" \
+  --short-flat --seed 421025 --worlds 512 --batches 3 --output train.npz --behavior-output actions.npz
+uv run --no-sync python "$tools/collect_mdp2_resets.py" --flat-state "$bed" \
+  --short-flat --seed 734933 --worlds 256 --batches 1 --output eval.npz
+uv run --no-sync python "$tools/pretrain_mdp2.py" --behavior actions.npz --output warm.pt
 uv run --no-sync isaaclab train --rl_library rsl_rl \
-  --task Isaac-Franka-Soil-Manipulation-HeightField-MDP2 --num_envs 4096 \
-  env.flat_state_file="$bed" env.reset_bank="$bank"
+  --task Isaac-Franka-Soil-Manipulation-HeightField-MDP2 --num_envs 1024 --seed 917101 \
+  --checkpoint "$PWD/warm.pt" --no-resume_optimizer_state --max_iterations 200 \
+  env.flat_state_file="$bed" env.reset_bank="$PWD/train.npz" env.record_visited=false \
+  agent.algorithm.schedule=fixed agent.algorithm.learning_rate=0.0000003 \
+  'agent.actor.distribution_cfg.std_range=[0.001,0.35]'
 ```
 
-The bank contains real analytical solver states from a pair of successive redistributions. Every saved state still needs work to reach its paired target. Resets reserve 25% of starts for fresh flat beds and use Beta success-guided sampling for bank states. A small GPU-resident buffer per world records new tool-clear, settled and incomplete states that changed during the rollout. The analytical physics, observations, rewards and masked resets replay as a CUDA graph.
+Behavior cloning initializes the actor. PPO then controls the arm directly, with no demonstration inputs. The checkpoint stores distribution parameters relative to the specified standard deviation range. Keep the range override when resuming this run. Omit the checkpoint and overrides to train from scratch.
 
-The MPM task `Isaac-Franka-Soil-Manipulation-MPM-MDP2` uses the same observation and action layout. Initialize its actor from an analytical checkpoint. Use the native, settled 6 mm crate snapshot and the medium archive configuration. MPM restores native particle state at flat starts and checks solver capacity at the reset and rollout boundaries. It captures the MDP2 and Newton work in separate graphs. The analytical reset bank records heights and arm state. For MPM, accurate disturbed-bed resets require their own native particle and material history.
+Resets reserve 25% of starts for fresh flat beds from the home pose. The remaining starts use Beta success-guided sampling. For a broader analytical curriculum, omit `--short-flat` during collection to gather approach, disturbed and near-complete starts. Set `env.record_visited=true` to retain slow, released, settled states with net progress and work remaining. Analytical physics, observations, rewards and masked resets replay as a CUDA graph.
+
+For `Isaac-Franka-Soil-Manipulation-MPM-MDP2`, start with one tray per GPU and the native 6 mm snapshot. The medium archive restores particle state and checks solver capacity. MDP2 and Newton capture their work separately. Only flat pairs with stationary arm states can transfer from the analytical bank. Disturbed MPM starts require native particle and material history. Keep `env.record_visited=false`.
 
 ## Evaluation
 
-Evaluate one first episode per tray. Fresh held-out cases use fork or corner targets independent of the measured training trajectories. The analytical task also accepts a separate bank of measured disturbed states for evaluation. Omit `--checkpoint` to run the matched zero-action control.
+Score the first episode of each tray with a deterministic actor. Choose an even number of trays no larger than the evaluation bank. Repeat with `--shuffle-target` to give the actor the opposite request while scoring the original target. Omit `--checkpoint` for zero joint offsets. These offsets allow the arm to drift under gravity.
 
 ```sh
-uv run --no-sync python scripts/benchmarks/soil_shaping/evaluate_mdp2.py \
-  --model HeightField --flat-state "$bed" --checkpoint /path/to/model.pt \
-  --start flat --split heldout --num-envs 256 --output heldout.json
+uv run --no-sync python "$tools/evaluate_mdp2.py" --model HeightField \
+  --flat-state "$bed" --checkpoint /path/to/model.pt --start short-flat \
+  --reset-bank eval.npz --split heldout --num-envs 32 --output paired.json
+uv run --no-sync python "$tools/evaluate_mdp2.py" --model HeightField \
+  --flat-state "$bed" --checkpoint /path/to/model.pt --start flat \
+  --split heldout --num-envs 128 --output home.json
 ```
+
+Report the short requests separately from home-pose starts on held-out fork and corner targets. Compare success and relative error reduction. A small whole-tray mean error can conceal a missed local request.
