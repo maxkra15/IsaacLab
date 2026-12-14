@@ -126,12 +126,11 @@ class MpmSoilManipulationEnv(SoilManipulationEnv):
         device = torch.device(cfg.sim.device)
         if device.type != "cuda":
             raise ValueError("Streamed MPM requires a CUDA simulation device.")
-        if cfg.reset_bank is not None or cfg.record_visited:
-            raise ValueError(
-                "MPM needs its own particle/constitutive reset records. Use the flat MPM start for transfer."
-            )
+        if cfg.record_visited:
+            raise ValueError("MPM cannot record height-only resets without particle and material history.")
         if cfg.flat_state_file is None or not Path(cfg.flat_state_file).is_file():
             raise FileNotFoundError("Prepare a settled AUER crate snapshot and set env.flat_state_file to its path.")
+        self.native_flat_file = cfg.flat_state_file
         self._mpm_spec = WindowSpec(cfg.window_particle_capacity, Path(cfg.flat_state_file))
         self._mpm_cfg = _mpm_workspace(cfg, self._mpm_spec)
         cfg.scene, cfg.sim = self._mpm_cfg.scene, self._mpm_cfg.sim

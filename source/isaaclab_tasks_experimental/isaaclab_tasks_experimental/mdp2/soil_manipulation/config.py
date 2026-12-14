@@ -12,6 +12,8 @@ from isaaclab_experimental.mdp2 import mdp
 
 from isaaclab.utils import configclass, replace
 
+from isaaclab_rl.rsl_rl import RslRlMLPModelCfg
+
 from isaaclab_tasks.contrib.franka_sand_shaping.height_field_env import FrankaHeightFieldEnvCfg
 from isaaclab_tasks.contrib.franka_sand_shaping.rsl_rl_ppo_cfg import FrankaSandShapePPORunnerCfg
 
@@ -76,6 +78,16 @@ def _progress_reward(
     return 0.99 * future - previous[world]
 
 
+@wp.func
+def _timeout_reward(world: int, time_out: wp.array[bool], partial: wp.array[float]) -> float:
+    return wp.where(time_out[world], partial[world], 0.0)
+
+
+@wp.func
+def _elapsed(world: int, steps: wp.array[int]) -> float:
+    return float(steps[world]) / 240.0
+
+
 def teacher_task(datum: float) -> mdp2.TaskCfg:
     """Expose the same measurements, action and objective on both soil solvers."""
     surface = mdp2.Term(warp=_map, shape=("worlds", *SHAPE))
@@ -105,11 +117,22 @@ def teacher_task(datum: float) -> mdp2.TaskCfg:
                 "tool_pose": mdp2.Observation(tool_pose, inputs={"pose": SOIL.tool_pose}),
                 "surface": mdp2.Observation(surface, inputs={"height": SOIL.surface}, params={"datum": datum}),
                 "target": mdp2.Observation(surface, inputs={"height": SOIL.target}, params={"datum": datum}),
-            }
+            },
+            "critic": {
+                "elapsed": mdp2.Observation(mdp2.Term(warp=_elapsed), inputs={"steps": mdp2.episode_length}),
+                "progress": mdp2.Observation(mdp.value, inputs={"value": SOIL.potential}),
+                "initial_error_mm": mdp2.Observation(mdp.value, inputs={"value": SOIL.start_error}, scale=1000.0),
+            },
         },
-        quantities={"surface_error_mm": mdp2.Quantity(mdp.value, inputs={"value": SOIL.error}, record=True)},
+        quantities={
+            "surface_error_mm": mdp2.Quantity(mdp.value, inputs={"value": SOIL.error}, record=True),
+            "final_progress": mdp2.Quantity(mdp.value, inputs={"value": SOIL.potential}, record=True),
+        },
         rewards={
             "completion": mdp2.Reward(mdp.value, inputs={"value": SOIL.reward}),
+            "partial": mdp2.Reward(
+                mdp2.Term(warp=_timeout_reward), inputs={"time_out": mdp2.time_out, "partial": SOIL.partial}
+            ),
             "progress": mdp2.Reward(
                 mdp2.Term(warp=_progress_reward),
                 inputs={
@@ -150,6 +173,7 @@ class SoilManipulationEnvCfg(MDP2RLEnvCfg):
     reset_bank: str | None = None
     record_visited: bool = True
     goal_split: str = "train"
+    partial_reward: float = 0.5
 
 
 @configclass
@@ -159,5 +183,15 @@ class SoilTeacherPPORunnerCfg(FrankaSandShapePPORunnerCfg):
     experiment_name = "franka_soil_mdp2_teacher"
     max_iterations = 5000
     save_interval = 100
-    num_steps_per_env = 24
-    algorithm = replace(FrankaSandShapePPORunnerCfg().algorithm, gamma=0.99, entropy_coef=0.001, num_learning_epochs=3)
+    num_steps_per_env = 48
+    clip_actions = None
+    obs_groups = {"actor": ["policy"], "critic": ["policy", "critic"]}
+    actor = replace(
+        FrankaSandShapePPORunnerCfg().actor,
+        distribution_cfg=RslRlMLPModelCfg.SquashedGaussianDistributionCfg(
+            class_name=f"{__package__}.policy:JointDistribution", init_std=0.10, std_range=(0.02, 0.35)
+        ),
+    )
+    algorithm = replace(
+        FrankaSandShapePPORunnerCfg().algorithm, gamma=0.99, lam=0.98, entropy_coef=0.0, num_learning_epochs=3
+    )

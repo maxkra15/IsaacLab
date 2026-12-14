@@ -12,6 +12,7 @@ from pathlib import Path
 
 import gymnasium as gym
 import isaaclab_tasks_experimental  # noqa: F401
+import numpy as np
 import torch
 from isaaclab_experimental.mdp2 import mdp
 
@@ -28,20 +29,32 @@ def main():
     parser.add_argument("--model", choices=("HeightField", "MPM"), required=True)
     parser.add_argument("--checkpoint", type=Path, help="A teacher checkpoint. Omit for zero actions.")
     parser.add_argument("--flat-state", type=Path)
+    parser.add_argument("--shuffle-target", action="store_true", help="Give the policy another world's target.")
     parser.add_argument("--reset-bank", type=Path, help="An independent measured evaluation bank.")
-    parser.add_argument("--start", choices=("flat", "disturbed", "near-complete"), default="flat")
+    parser.add_argument(
+        "--start", choices=("flat", "short-flat", "approach", "disturbed", "near-complete"), default="flat"
+    )
     parser.add_argument("--split", choices=("train", "heldout"), default="heldout")
     parser.add_argument("--num-envs", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.shuffle_target and (args.checkpoint is None or args.num_envs < 2):
+        parser.error("--shuffle-target requires a checkpoint and at least two environments.")
     if args.num_envs < 1:
         parser.error("--num-envs must be positive.")
     if (args.reset_bank is None) != (args.start == "flat"):
-        parser.error("Supply an independent --reset-bank for disturbed or near-complete starts.")
-    if args.model == "MPM" and (args.flat_state is None or args.reset_bank is not None):
-        parser.error("MPM evaluation currently requires a native --flat-state and supports flat starts.")
+        parser.error("Supply an independent --reset-bank for all bank starts.")
+    paired = args.start == "short-flat"
+    if args.reset_bank:
+        with np.load(args.reset_bank, allow_pickle=False) as data:
+            if paired != ("family" in data and np.all(data["family"] == 1)):
+                parser.error("Use --start short-flat only with a paired short-flat bank.")
+    if paired and args.num_envs % 2:
+        parser.error("Use an even --num-envs to preserve opposed pairs.")
+    if args.model == "MPM" and (args.flat_state is None or args.start not in ("flat", "short-flat")):
+        parser.error("MPM evaluation currently requires a native --flat-state and a flat or short-flat start.")
     task = f"Isaac-Franka-Soil-Manipulation-{args.model}-MDP2"
     cfg = parse_env_cfg(task, device=args.device, num_envs=args.num_envs)
     cfg.episode_budget = args.num_envs
@@ -59,10 +72,12 @@ def main():
         wrapped = wrap_rsl_rl_env(game, agent)
         if args.reset_bank is not None:
             bank = mdp.get_reset_states(env.state, "events.soil_bank")
-            stage_size = bank.size // 3
-            stage = 1 if args.start == "disturbed" else 2
+            stage_size = bank.size if paired else bank.size // 3
+            if env.num_envs > stage_size:
+                raise ValueError(f"Reduce --num-envs to at most {stage_size} to avoid repeated bank rows.")
+            stage = 0 if paired else ("approach", "disturbed", "near-complete").index(args.start)
             ids = torch.arange(env.num_envs, device=env.device)
-            bank.pin(stage * stage_size + ids % stage_size)
+            bank.pin(stage * stage_size + ids)
             wrapped.reset()
         policy = None
         if args.checkpoint is not None:
@@ -70,9 +85,18 @@ def main():
             runner.load(str(args.checkpoint), load_cfg={"actor": True}, map_location=args.device)
             policy = runner.get_inference_policy(device=args.device)
         observations = wrapped.get_observations()
+        initial_mae = 1000.0 * (env.target - env.surface).abs().mean((1, 2))
+        if args.shuffle_target:
+            # Freeze the distractors for the whole trial, even if another world has already reset.
+            cells = env.target[0].numel()
+            requested = observations["policy"][:, -cells:]
+            torch.testing.assert_close(requested, (env.target.flatten(1) - env._rest_height) * 50.0)
+            distractors = requested[ids ^ 1] if paired else requested.roll(1, dims=0)
         zero_actions = torch.zeros((env.num_envs, wrapped.num_actions), device=env.device)
         with torch.inference_mode():
             for _ in range(int(env.max_episode_length) + 1):
+                if args.shuffle_target:
+                    observations["policy"][:, -cells:].copy_(distractors)
                 observations, _, dones, _ = wrapped.step(policy(observations) if policy else zero_actions)
                 if policy is not None:
                     policy.reset(dones)
@@ -82,14 +106,20 @@ def main():
         if not torch.equal(records["world"][indices].long(), expected) or (records["episode"] != 0).any():
             raise RuntimeError("Expected exactly the first scored episode from each world.")
         rows = {name: value[indices].cpu().tolist() for name, value in records.items()}
+        rows["initial_error_mm"] = initial_mae.cpu().tolist()
+        improvement = 1.0 - records["surface_error_mm"][indices] / initial_mae.clamp_min(0.01)
     summary = {
         "task": task,
         "start": args.start,
+        "shuffled_target": args.shuffle_target,
         "split": args.split,
         "seed": args.seed,
         "episodes": args.num_envs,
         "successes": int(sum(rows["termination/success"])),
         "invalid": int(sum(rows["termination/invalid"])),
+        "mean_initial_height_error_mm": sum(rows["initial_error_mm"]) / args.num_envs,
+        "improved_over_one_percent": int((improvement > 0.01).sum()),
+        "mean_relative_improvement": float(improvement.mean()),
         "mean_final_height_error_mm": sum(rows["surface_error_mm"]) / args.num_envs,
         "episodes_by_world": rows,
     }

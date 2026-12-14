@@ -57,6 +57,7 @@ class SoilManipulationEnv(MDP2RLEnv):
 
     cfg: SoilManipulationEnvCfg
     reset_soil_capturable = True
+    native_flat_file: str | None = None
 
     def _build(self, task, previous=None):
         if previous is None:
@@ -64,7 +65,9 @@ class SoilManipulationEnv(MDP2RLEnv):
         if self.cfg.reset_bank is not None and "soil_bank" not in task.events:
             from .resets import reset_event
 
-            bank = reset_event(self.cfg.reset_bank, record_visited=self.cfg.record_visited)
+            bank = reset_event(
+                self.cfg.reset_bank, record_visited=self.cfg.record_visited, native_flat_file=self.native_flat_file
+            )
             task = replace(task, events={**task.events, "soil_bank": bank})
         super()._build(task, previous)
 
@@ -89,6 +92,9 @@ class SoilManipulationEnv(MDP2RLEnv):
         self._previous_surface = self.surface.clone()
         self._start_surface = self.surface.clone()
         self._reward = torch.zeros(self.num_envs, device=self.device)
+        if not 0.0 <= self.cfg.partial_reward < 1.0:
+            raise ValueError("The partial reward must be nonnegative and smaller than the completion reward.")
+        self._partial = torch.zeros_like(self._reward)
         self._error = torch.zeros_like(self._reward)
         self._start_error = torch.ones_like(self._reward)
         self._potential = torch.zeros_like(self._reward)
@@ -140,6 +146,8 @@ class SoilManipulationEnv(MDP2RLEnv):
             "invalid": self.invalid,
             "reward": self._reward,
             "error": self._error,
+            "partial": self._partial,
+            "start_error": self._start_error,
             "potential": self._potential,
             "previous_potential": self._previous_potential,
             "recordable": self._recordable,
@@ -236,7 +244,10 @@ class SoilManipulationEnv(MDP2RLEnv):
         self._reward.copy_(self._success / self.step_dt)
         joint_speed = self.scene["robot"].data.joint_vel.torch.abs().amax(1)
         changed = (self.surface - self._start_surface).abs().amax((1, 2)) >= 0.002
-        self._recordable.copy_(clear & settled & changed & (joint_speed < 0.15) & ~match & ~self.invalid)
+        # Credit only the final, released shape. A repeated cut/undo cycle earns no extra reward.
+        improved = clear & settled & changed & ~match & ~self.invalid & (potential > 0.0)
+        self._partial.copy_(torch.where(improved, potential * (self.cfg.partial_reward / self.step_dt), 0.0))
+        self._recordable.copy_(improved & (joint_speed < 0.15))
 
     def _reset_work(self, mask, render=False):
         work = super()._reset_work(mask, render=render)
