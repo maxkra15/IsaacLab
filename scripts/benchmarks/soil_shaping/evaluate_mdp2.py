@@ -86,6 +86,13 @@ def main():
             policy = runner.get_inference_policy(device=args.device)
         observations = wrapped.get_observations()
         initial_mae = 1000.0 * (env.target - env.surface).abs().mean((1, 2))
+        if paired:
+            # A different rasterizer must preserve the requested displacement after reset.
+            with np.load(args.reset_bank, allow_pickle=False) as data:
+                n, h, w = env.target.shape
+                start = data["height"][:n].reshape(n, h, 2, w, 2).mean((2, 4))
+                change = torch.as_tensor(data["target"][:n] - start, device=env.device)
+            torch.testing.assert_close(env.target - env.surface, change, atol=1e-7, rtol=0)
         if args.shuffle_target:
             # Freeze the distractors for the whole trial, even if another world has already reset.
             cells = env.target[0].numel()

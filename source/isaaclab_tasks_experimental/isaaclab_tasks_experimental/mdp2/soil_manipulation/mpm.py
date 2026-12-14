@@ -188,6 +188,9 @@ class MpmSoilManipulationEnv(SoilManipulationEnv):
             flags=newton.StateFlags.BODY | newton.StateFlags.PARTICLE,
         )
         self._window.reset_from_source(ids, 0)
+        # Both procedural and paired targets encode a change relative to the stored flat map.
+        # The paged particle raster may differ from that map even before the first step.
+        self.target[ids] = self.surface[ids] + (self.target[ids] - self._height0)
 
     def _check_mpm_status(self):
         self._archive_host._mpm.check_sparse_grid_rebuild_status()
