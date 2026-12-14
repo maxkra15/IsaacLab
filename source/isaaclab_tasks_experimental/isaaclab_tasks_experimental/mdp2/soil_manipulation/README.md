@@ -6,13 +6,13 @@ Completion requires at least 55% error reduction over the tray and in both the c
 
 ## State teacher
 
-Prepare a settled AUER snapshot with `scripts/environments/state_machine/prepare_franka_sand_stroke.py` in the CUDA Newton and Warp environment. Collect opposing short requests from the same stationary pose just above a flat bed. The collector replays each trajectory in the analytical environment and keeps pairs only when the requested motion succeeds and holding still or replaying the opposite motion fails. Keep the evaluation bank separate.
+Prepare a settled AUER snapshot with `scripts/environments/state_machine/prepare_franka_sand_stroke.py` in the CUDA Newton and Warp environment. Collect pairs of opposing requests on a flat bed. The two requests in a pair start from the same stationary robot pose. Use `--vary-start` to sample the home pose, a hover just above the sand and the reach between them. The collector replays each trajectory in the analytical environment and keeps pairs only when the requested motion succeeds and holding still or replaying the opposite motion fails. Keep the evaluation bank separate.
 
 ```sh
 bed=datasets/franka_auer_crate/flat.npz
 tools=scripts/benchmarks/soil_shaping
 uv run --no-sync python "$tools/collect_mdp2_resets.py" --flat-state "$bed" \
-  --short-flat --seed 421025 --worlds 512 --batches 3 --output train.npz --behavior-output actions.npz
+  --short-flat --vary-start --seed 100173 --worlds 512 --batches 3 --output train.npz --behavior-output actions.npz
 uv run --no-sync python "$tools/collect_mdp2_resets.py" --flat-state "$bed" \
   --short-flat --seed 734933 --worlds 256 --batches 1 --output eval.npz
 uv run --no-sync python "$tools/pretrain_mdp2.py" --behavior actions.npz --output warm.pt
@@ -28,11 +28,11 @@ Behavior cloning initializes the actor. PPO then controls the arm directly, with
 
 Resets reserve 25% of starts for fresh flat beds from the home pose. The remaining starts use Beta success-guided sampling. For a broader analytical curriculum, omit `--short-flat` during collection to gather approach, disturbed and near-complete starts. Set `env.record_visited=true` to retain slow, released, settled states with net progress and work remaining. Analytical physics, observations, rewards and masked resets replay as a CUDA graph.
 
-For `Isaac-Franka-Soil-Manipulation-MPM-MDP2`, start with one tray per GPU and the native 6 mm snapshot. The medium archive restores particle state and checks solver capacity. MDP2 and Newton capture their work separately. Only flat pairs with stationary arm states can transfer from the analytical bank. Disturbed MPM starts require native particle and material history. Keep `env.record_visited=false`.
+For `Isaac-Franka-Soil-Manipulation-MPM-MDP2`, start with one tray per GPU and the native 6 mm snapshot. The medium archive restores particle state and checks solver capacity. The environment applies the requested displacement to the measured particle surface after reset. MDP2 and Newton capture their work separately. Only flat pairs with stationary arm states can transfer from the analytical bank. Disturbed MPM starts require native particle and material history. Keep `env.record_visited=false`. For short-request training, `env.task.terminations.time_out.episode_length_s=1.0` gives 30 controls. Evaluate with the default eight-second budget to check whether the policy preserves its work.
 
 ## Evaluation
 
-Score the first episode of each tray with a deterministic actor. Choose an even number of trays no larger than the evaluation bank. Repeat with `--shuffle-target` to give the actor the opposite request while scoring the original target. Omit `--checkpoint` for zero joint offsets. These offsets allow the arm to drift under gravity.
+Score the first episode of each tray with a deterministic actor. Choose an even number of trays no larger than the evaluation bank. For the analytical model, repeat `--start short-flat` with `--start short-home` to move the arm to home while preserving the same fine bed and targets. Repeat with `--shuffle-target` to give the actor the opposite request while scoring the original target. Omit `--checkpoint` for zero joint offsets. These offsets allow the arm to drift under gravity.
 
 ```sh
 uv run --no-sync python "$tools/evaluate_mdp2.py" --model HeightField \

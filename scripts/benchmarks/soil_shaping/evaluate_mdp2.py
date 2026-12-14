@@ -14,6 +14,7 @@ import gymnasium as gym
 import isaaclab_tasks_experimental  # noqa: F401
 import numpy as np
 import torch
+from isaaclab_experimental import mdp2
 from isaaclab_experimental.mdp2 import mdp
 
 from isaaclab.app import launch_simulation
@@ -32,7 +33,9 @@ def main():
     parser.add_argument("--shuffle-target", action="store_true", help="Give the policy another world's target.")
     parser.add_argument("--reset-bank", type=Path, help="An independent measured evaluation bank.")
     parser.add_argument(
-        "--start", choices=("flat", "short-flat", "approach", "disturbed", "near-complete"), default="flat"
+        "--start",
+        choices=("flat", "short-flat", "short-home", "approach", "disturbed", "near-complete"),
+        default="flat",
     )
     parser.add_argument("--split", choices=("train", "heldout"), default="heldout")
     parser.add_argument("--num-envs", type=int, default=1)
@@ -46,11 +49,11 @@ def main():
         parser.error("--num-envs must be positive.")
     if (args.reset_bank is None) != (args.start == "flat"):
         parser.error("Supply an independent --reset-bank for all bank starts.")
-    paired = args.start == "short-flat"
+    paired = args.start in ("short-flat", "short-home")
     if args.reset_bank:
         with np.load(args.reset_bank, allow_pickle=False) as data:
             if paired != ("family" in data and np.all(data["family"] == 1)):
-                parser.error("Use --start short-flat only with a paired short-flat bank.")
+                parser.error("Use short-flat or short-home for paired banks only.")
     if paired and args.num_envs % 2:
         parser.error("Use an even --num-envs to preserve opposed pairs.")
     if args.model == "MPM" and (args.flat_state is None or args.start not in ("flat", "short-flat")):
@@ -61,7 +64,17 @@ def main():
     cfg.seed, cfg.goal_split = args.seed, args.split
     if args.flat_state is not None:
         cfg.flat_state_file = str(args.flat_state.resolve())
-    if args.reset_bank is not None:
+    if args.start == "short-home":
+        # Leave the standard arm reset intact. Replay the same fine bed and goal as short-flat.
+        soil = mdp2.Entity("soil")
+        with np.load(args.reset_bank, allow_pickle=False) as data:
+            inputs = {key: torch.as_tensor(data[key], device=args.device) for key in ("height", "target")}
+        cfg.task.events["soil_bank"] = mdp2.Event(
+            mdp.reset_to_states,
+            outputs={"height": soil.height, "target": soil.target},
+            params={"source": mdp.FromTensors(inputs), "shared": True},
+        )
+    elif args.reset_bank is not None:
         cfg.reset_bank = str(args.reset_bank.resolve())
         cfg.record_visited = False
     agent = load_cfg_from_registry(task, "rsl_rl_cfg_entry_point")

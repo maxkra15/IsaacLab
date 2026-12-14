@@ -54,7 +54,7 @@ def _capsule_gap(
         wp.atomic_min(margin, world, wp.max(bottom, 0.0) - height[world, row, column])
 
 
-def collect(game, samples, *, shared_hover=None):
+def collect(game, samples, *, shared_hover=None, vary_start=False):
     """Save physical states along each path and pair them with its reached, settled surface."""
     short_flat = shared_hover is not None
     env = game.unwrapped
@@ -141,6 +141,15 @@ def collect(game, samples, *, shared_hover=None):
         q = shared_hover["position"].expand_as(arm.data.joint_pos.torch).contiguous()
         qd = torch.zeros_like(q)
         commanded = shared_hover["target"].expand_as(targets).contiguous()
+        approach = hover
+        if vary_start:
+            # Each opposed pair shares a stationary pose. Sample both endpoints
+            # and the reach between them, then qualify the trajectory in MDP2.
+            rest = arm.data.default_joint_pos.torch
+            fraction = (2 * samples[:, :1] - 0.5).clamp(0.0, 1.0)
+            q = torch.lerp(rest, q, fraction)
+            commanded = torch.lerp(rest, commanded, fraction)
+            approach = torch.lerp(home[:, :3], hover, fraction)
         arm.write_joint_position_to_sim_index(position=q, env_ids=worlds)
         arm.write_joint_velocity_to_sim_index(velocity=qd, env_ids=worlds)
         arm.actuators.target_command.set_position_index(value=commanded, env_ids=worlds)
@@ -152,7 +161,7 @@ def collect(game, samples, *, shared_hover=None):
         from_cut = pose(hover[:, :2], ground - (0.007 + 0.009 * samples[:, 6:7]))
         tip_end = from_cut[:, :2] + axis * (0.022 + 0.023 * samples[:, 5:6])
         to_cut = pose(tip_end, from_cut[:, 2:])
-        move(hover, from_cut, 7)
+        move(approach, from_cut, 7)
         move(from_cut, to_cut, 10)
         above_end = pose(tip_end, ground + 0.042)
         move(to_cut, above_end, 10)
@@ -319,11 +328,14 @@ def main():
     parser.add_argument("--capture-only", action="store_true", help="Save candidates without native qualification.")
     parser.add_argument("--behavior-output", type=Path, help="Save actor observations and measured joint actions.")
     parser.add_argument("--short-flat", action="store_true", help="Collect paired strokes from a shared flat start.")
+    parser.add_argument("--vary-start", action="store_true", help="Include home and intermediate short-flat poses.")
     parser.add_argument("--worlds", type=int, default=128)
     parser.add_argument("--batches", type=int, default=4)
     parser.add_argument("--seed", type=int, default=421025)
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
+    if args.vary_start and (not args.short_flat or args.candidates):
+        parser.error("--vary-start applies only when collecting new --short-flat candidates.")
     if min(args.worlds, args.batches) < 1:
         parser.error("--worlds and --batches must be positive.")
     if args.capture_only and (args.behavior_output or args.candidates):
@@ -357,7 +369,7 @@ def main():
                     if args.short_flat:
                         draws = draws.repeat_interleave(2, dim=0)
                         draws[1::2, 2] = (draws[1::2, 2] + 0.5) % 1.0
-                    block = collect(game, draws, shared_hover=shared_hover)
+                    block = collect(game, draws, shared_hover=shared_hover, vary_start=args.vary_start)
                     block["case"] += batch * args.worlds
                     batches.append(block)
             bank = {name: np.concatenate([block[name] for block in batches]) for name in batches[0]}
