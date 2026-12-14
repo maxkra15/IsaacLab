@@ -42,7 +42,6 @@ def _capsule_bottom(xy: wp.vec2, center: wp.vec3, half_axis: wp.vec3, radius: fl
     return center[2] + t * half_axis[2] - wp.sqrt(inside)
 
 
-@wp.kernel
 def _cut(
     height: wp.array3d[float],
     moved: wp.array3d[float],
@@ -120,6 +119,16 @@ def _cut(
             )
 
 
+# Contact cells scatter both reaction forces and displaced soil. Keep ordinary
+# training fast and order the additions only for reproducible physics runs.
+_cut_fast = wp.kernel(_cut)
+_cut_ordered = wp.kernel(
+    _cut,
+    module="unique",
+    module_options={"deterministic": wp.DeterministicMode.RUN_TO_RUN, "deterministic_max_records": 5},
+)
+
+
 @wp.func
 def _flux(difference: float, limit: float):
     return wp.sign(difference) * wp.max(0.0, wp.abs(difference) - limit)
@@ -160,6 +169,7 @@ class HeightFieldSoil:
         dt: float,
         density: float = 1550.0,
         friction: float = 0.58,
+        deterministic: bool = False,
     ):
         if min(num_envs, *shape, initial_height, pad_radius, pad_length, dt, density) <= 0:
             raise ValueError("Height-field dimensions, tool geometry, time step and density must be positive.")
@@ -177,6 +187,7 @@ class HeightFieldSoil:
         dy = (bed_y[1] - bed_y[0]) / shape[0]
         phi = math.atan(friction)
         passive_pressure = density * 9.81 * (1 + math.sin(phi)) / (1 - math.sin(phi))
+        self._cut = _cut_ordered if deterministic else _cut_fast
         self._cut_args = [bed_x[0], bed_y[0], dx, dy, pad_radius, pad_length / 2, passive_pressure, self._reaction]
         # Same four-face repose law as the excavator analytic model, scaled to
         # the tray resolution and material. A rate <= 1/4 preserves positivity.
@@ -187,7 +198,7 @@ class HeightFieldSoil:
         self._reaction.zero_()
         wp.copy(self._moved, self._height)
         wp.launch(
-            _cut,
+            self._cut,
             self._height.shape,
             [self._height, self._moved, pose, self._previous, *self._cut_args],
             device=self._height.device,

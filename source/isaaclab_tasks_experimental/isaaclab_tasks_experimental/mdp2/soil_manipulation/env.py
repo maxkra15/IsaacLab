@@ -182,6 +182,7 @@ class SoilManipulationEnv(MDP2RLEnv):
             SHAPER_PAD_LENGTH,
             self.device,
             self.physics_dt,
+            deterministic=self._backend.deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED,
         )
         self._height = self.soil.height
         self._reaction = wp.from_torch(self.soil.reaction)
