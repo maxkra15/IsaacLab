@@ -5,6 +5,7 @@
 
 """Coupled Newton soil for the shared MDP2 teacher, with a bounded particle archive."""
 
+from functools import partial
 from pathlib import Path
 
 import newton
@@ -159,16 +160,28 @@ class MpmSoilManipulationEnv(SoilManipulationEnv):
             (self._archive_host._outside_bed_mass > 0.025) | ~torch.isfinite(self.tool_pose).all(1)
         )
 
+    def _reset_work(self, mask, render=False):
+        work = super()._reset_work(mask, render=render)
+        # Committing joints runs coupled forward. Its single-world MPM path
+        # reads the reset mask on the host, and a reset may clear solver faults.
+        return [
+            (False if isinstance(fn, partial) and fn.func == self._commit else capturable, fn)
+            for capturable, fn in work
+        ]
+
+    def _commit(self, mask):
+        self._check_mpm_status()
+        super()._commit(mask)
+
     def _initialize_material_reset(self, mask):
         # Native material is restored by the eager archive reset after arm commit.
         pass
 
     def _reset_soil(self, mask):
-        # A native masked reset clears sparse-grid faults. Inspect their status eagerly before it runs.
+        # This runs after the checked arm commit and restores the archive for the same mask.
         ids = mask.torch.nonzero(as_tuple=False).flatten()
         if ids.numel() == 0:
             return
-        self._check_mpm_status()
         self._world_mask[:-1].copy_(mask.torch)
         reset_mpm_solver_state(
             self._archive_host._backend,
