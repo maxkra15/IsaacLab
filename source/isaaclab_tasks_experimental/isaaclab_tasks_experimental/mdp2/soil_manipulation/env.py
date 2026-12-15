@@ -66,7 +66,11 @@ class SoilManipulationEnv(MDP2RLEnv):
             from .resets import reset_event
 
             bank = reset_event(
-                self.cfg.reset_bank, record_visited=self.cfg.record_visited, native_flat_file=self.native_flat_file
+                self.cfg.reset_bank,
+                record_visited=self.cfg.record_visited,
+                native_flat_file=self.native_flat_file,
+                step=self._curriculum_step,
+                uniform_step=self.cfg.uniform_reset_step,
             )
             task = replace(task, events={**task.events, "soil_bank": bank})
         super()._build(task, previous)
@@ -102,6 +106,11 @@ class SoilManipulationEnv(MDP2RLEnv):
         self._recordable = torch.zeros_like(self._reward)
         self._success = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.invalid = torch.zeros_like(self._success)
+        if self.cfg.uniform_reset_step < 0:
+            raise ValueError("uniform_reset_step must be nonnegative.")
+        self._curriculum_step = (
+            torch.zeros(1, dtype=torch.int32, device=self.device) if self.cfg.uniform_reset_step else None
+        )
         self._epoch = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self._worlds = torch.arange(self.num_envs, device=self.device)
         if self.cfg.goal_split not in ("train", "heldout"):
@@ -224,6 +233,8 @@ class SoilManipulationEnv(MDP2RLEnv):
 
     def _simulate(self):
         super()._simulate()
+        if self._curriculum_step is not None:
+            self._curriculum_step.add_(1)
         self._update_teacher()
 
     def _update_teacher(self):

@@ -9,9 +9,8 @@ import argparse
 from pathlib import Path
 
 import gymnasium as gym
-import isaaclab_tasks_experimental  # noqa: F401
-import numpy as np
 import torch
+from isaaclab_tasks_experimental.mdp2.soil_manipulation.ppo import load_demonstrations
 
 from isaaclab.app import launch_simulation
 
@@ -37,18 +36,12 @@ def main():
     agent.actor.distribution_cfg.init_std = 0.03
     cfg.seed = agent.seed = args.seed
     agent.device = args.device
-    with np.load(args.behavior, allow_pickle=False) as data:
-        obs = torch.as_tensor(data["obs"], device=args.device, dtype=torch.float32)
-        actions = torch.as_tensor(data["target"], device=args.device, dtype=torch.float32)
-
     with launch_simulation(cfg, {"headless": True, "visualizer": "none"}), gym.make(task, cfg=cfg) as game:
         wrapped = wrap_rsl_rl_env(game, agent)
         runner = create_rsl_rl_runner(wrapped, agent)
         actor = runner.alg.get_policy()
-        if obs.shape != (len(actions), actor.obs_dim) or actions.shape != (len(obs), wrapped.num_actions):
-            raise ValueError("Expected one policy observation and seven joint offsets per sample.")
-        if len(obs) < 2 or not torch.isfinite(obs).all() or not (actions.abs() <= 1.0).all():
-            raise ValueError("Expected finite demonstrations and joint offsets in [-1, 1].")
+        obs, actions = load_demonstrations(args.behavior, actor.obs_dim, wrapped.num_actions, args.device)
+        obs = obs.float()
 
         # Scale arm and depth features separately. Floor the deviation of quiet cells.
         center = obs.mean(0)

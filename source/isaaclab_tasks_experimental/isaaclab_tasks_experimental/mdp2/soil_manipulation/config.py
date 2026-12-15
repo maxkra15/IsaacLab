@@ -12,7 +12,7 @@ from isaaclab_experimental.mdp2 import mdp
 
 from isaaclab.utils import configclass, replace
 
-from isaaclab_rl.rsl_rl import RslRlMLPModelCfg
+from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlPpoAlgorithmCfg
 
 from isaaclab_tasks.contrib.franka_sand_shaping.height_field_env import FrankaHeightFieldEnvCfg
 from isaaclab_tasks.contrib.franka_sand_shaping.rsl_rl_ppo_cfg import FrankaSandShapePPORunnerCfg
@@ -172,8 +172,19 @@ class SoilManipulationEnvCfg(MDP2RLEnvCfg):
     flat_state_file: str | None = None
     reset_bank: str | None = None
     record_visited: bool = True
+    uniform_reset_step: int = 0
+    """Keep Beta guidance until half this step count, then fade to uniform draws. Zero disables the fade."""
     goal_split: str = "train"
     partial_reward: float = 0.5
+
+
+@configclass
+class SoilPPOCfg(RslRlPpoAlgorithmCfg):
+    """Optionally rehearse demonstrated joint offsets during the on-policy update."""
+
+    class_name: str = f"{__package__}.ppo:SoilPPO"
+    demonstrations: str | None = None
+    demonstration_weight: float = 0.0
 
 
 @configclass
@@ -192,6 +203,17 @@ class SoilTeacherPPORunnerCfg(FrankaSandShapePPORunnerCfg):
             class_name=f"{__package__}.policy:JointDistribution", init_std=0.10, std_range=(0.02, 0.35)
         ),
     )
-    algorithm = replace(
-        FrankaSandShapePPORunnerCfg().algorithm, gamma=0.99, lam=0.98, entropy_coef=0.0, num_learning_epochs=3
+    algorithm = SoilPPOCfg(
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        entropy_coef=0.0,
+        num_learning_epochs=3,
+        num_mini_batches=4,
+        learning_rate=3.0e-4,
+        schedule="adaptive",
+        gamma=0.99,
+        lam=0.98,
+        desired_kl=0.01,
+        max_grad_norm=1.0,
     )

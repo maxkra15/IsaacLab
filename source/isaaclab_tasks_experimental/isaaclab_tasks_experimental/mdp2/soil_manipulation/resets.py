@@ -5,15 +5,18 @@
 
 """Success-guided reset sampling for the soil teacher."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 import torch
+import warp as wp
 from isaaclab_experimental import mdp2
 from isaaclab_experimental.mdp2 import mdp
 from isaaclab_experimental.mdp2.eager import TermContext
 
-from isaaclab.envs.reset import BetaSamplingScoreCfg, ResetStateSamplerCfg
+from isaaclab.envs.reset import BetaSamplingScore, BetaSamplingScoreCfg, ResetStateSamplerCfg, beta_sampling_score
 
 from isaaclab_tasks.contrib.franka_sand_shaping.crate_geometry import BED_FLOOR_Z, BED_X, BED_Y, SAND_TOP_Z
 from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import settled_surface_success
@@ -95,8 +98,51 @@ class FromSoilRollouts:
         return {name: torch.as_tensor(value[selected], device=ctx.rng.device) for name, value in values.items()}
 
 
-def reset_event(path: str, *, record_visited: bool = True, native_flat_file: str | None = None) -> mdp2.Event:
+@wp.kernel(enable_backward=False)
+def _fade_beta(
+    rate: wp.array[float], target: float, kappa: float, step: wp.array[int], uniform_step: int, out: wp.array[float]
+):
+    i = wp.tid()
+    mix = wp.clamp(2.0 * float(step[0]) / float(uniform_step) - 1.0, 0.0, 1.0)
+    out[i] = (1.0 - mix) * beta_sampling_score(rate[i], target, kappa) + mix
+
+
+class _FadingBetaScore(BetaSamplingScore):
+    """Interpolate the native success score toward equal weights inside the captured reset."""
+
+    def __init__(self, cfg: BetaSamplingScoreCfg, *, step: torch.Tensor, uniform_step: int):
+        super().__init__(cfg)
+        self.step = wp.from_torch(step)
+        self.uniform_step = uniform_step
+
+    def score(self, metrics: Mapping[str, wp.array], out: wp.array) -> None:
+        wp.launch(
+            _fade_beta,
+            out.shape,
+            [metrics[self.cfg.metric], self.cfg.target, self.cfg.kappa, self.step, self.uniform_step, out],
+            device=out.device,
+        )
+
+
+def reset_event(
+    path: str,
+    *,
+    record_visited: bool = True,
+    native_flat_file: str | None = None,
+    step: torch.Tensor | None = None,
+    uniform_step: int = 0,
+) -> mdp2.Event:
     """Apply measured bank starts while retaining a quarter fresh flat resets."""
+    sampler = ResetStateSamplerCfg(
+        history_length=50,
+        scores=[BetaSamplingScoreCfg(target=0.3, kappa=2.0)],
+        uniform_weight=0.15,
+    )
+    if uniform_step:
+        if record_visited or step is None:
+            raise ValueError("A uniform reset schedule needs a shared bank (record_visited=False) and a step counter.")
+        # Bind the live device counter after config construction, which copies nested fields.
+        sampler.scores[0].class_type = partial(_FadingBetaScore, step=step, uniform_step=uniform_step)
     inputs = {"succeeded": _SOIL.success, "terminated": mdp2.terminated, "time_out": mdp2.time_out}
     if record_visited:
         inputs["record_if"] = _SOIL.recordable
@@ -107,11 +153,7 @@ def reset_event(path: str, *, record_visited: bool = True, native_flat_file: str
         params={
             "source": FromSoilRollouts(path, native_flat_file),
             "shared": not record_visited,
-            "sampler": ResetStateSamplerCfg(
-                history_length=50,
-                scores=[BetaSamplingScoreCfg(target=0.3, kappa=2.0, weight=1.0)],
-                uniform_weight=0.15,
-            ),
+            "sampler": sampler,
             "default_reset_probability": 0.25,
             "record": mdp.RecordVisited(num_states=2, probability=0.01) if record_visited else None,
         },
