@@ -24,6 +24,10 @@ uv run --no-sync isaaclab train --rl_library rsl_rl \
   'agent.actor.distribution_cfg.std_range=[0.001,0.35]'
 ```
 
+To train one actor across a wider range of requests, add `--expand-goals` to both collection commands and use at least three batches per bank. Every three batches include centered strokes, translated strokes and two cuts. The two-cut pairs share their first cut and request different second cuts. The collector rejects goals that either measured change can satisfy alone. Only the final target is visible to the policy.
+
+Use `--recovery-rollouts 3` on the training collection to add examples of corrections. After labeling each action, the collector perturbs the servo command and recomputes the offset to the demonstrated joint target from the resulting state. These extra samples only initialize the actor. Qualification and evaluation use undisturbed commands.
+
 Behavior cloning initializes the actor. PPO then controls the arm directly, with no demonstration inputs. The checkpoint stores distribution parameters relative to the specified standard deviation range. Keep the range override when resuming this run. Omit the checkpoint and overrides to train from scratch.
 
 Resets reserve 25% of starts for fresh flat beds from the home pose. The remaining starts use Beta success-guided sampling. For a broader analytical curriculum, omit `--short-flat` during collection to gather approach, disturbed and near-complete starts. Set `env.record_visited=true` to retain slow, released, settled states with net progress and work remaining. Analytical physics, observations, rewards and masked resets replay as a CUDA graph.
@@ -42,5 +46,7 @@ uv run --no-sync python "$tools/evaluate_mdp2.py" --model HeightField \
   --flat-state "$bed" --checkpoint /path/to/model.pt --start flat \
   --split heldout --num-envs 128 --output home.json
 ```
+
+For expanded banks, `paired.pattern` identifies centered (0), translated (1) and two-cut (2) requests. Report each separately. The `paired.two_pass` diagnostic measures final height error reduction in cells changed by just one demonstrated cut. It does not impose a contact order.
 
 Report the short requests separately from home-pose starts on held-out fork and corner targets. Compare success and relative error reduction. A small whole-tray mean error can conceal a missed local request.

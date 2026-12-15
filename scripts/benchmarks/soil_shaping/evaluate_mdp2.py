@@ -21,7 +21,34 @@ from isaaclab.app import launch_simulation
 
 from isaaclab_rl.entrypoints.backends.runner_rsl_rl import create_rsl_rl_runner, wrap_rsl_rl_env
 
+from isaaclab_tasks.contrib.franka_sand_shaping.surface_goals import surface_cut_mask
 from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry, parse_env_cfg
+
+
+def _region_progress(first: torch.Tensor, goal: torch.Tensor, final_error: torch.Tensor, worlds: torch.Tensor) -> dict:
+    """Score exclusive regions of two-pass requests, regardless of the policy's contact order.
+
+    The intermediate and goal maps are displacements from the same initial bed. Exclude cells
+    changed by both passes, and report only worlds with a measurable request in each region.
+    """
+    flat = torch.zeros_like(goal)
+    requested = surface_cut_mask(goal.abs(), flat)
+    a = surface_cut_mask(first.abs(), flat)
+    b = surface_cut_mask((goal - first).abs(), flat)
+    masks = torch.stack((requested & a & ~b, requested & b & ~a))
+    initial = (goal.abs() * masks).sum((-2, -1))
+    final = (final_error * masks).sum((-2, -1))
+    eligible = (initial > 0.0).all(dim=0)
+    progress = 1.0 - final[:, eligible] / initial[:, eligible]
+    return {
+        "episodes": worlds.numel(),
+        "eligible_worlds": worlds[eligible].tolist(),
+        "first_region_improvement": progress[0].tolist(),
+        "second_region_improvement": progress[1].tolist(),
+        "mean_first_region_improvement": float(progress[0].mean()) if progress.numel() else None,
+        "mean_second_region_improvement": float(progress[1].mean()) if progress.numel() else None,
+        "both_regions_improved_over_one_percent": int((progress > 0.01).all(dim=0).sum()),
+    }
 
 
 def main():
@@ -99,12 +126,24 @@ def main():
             policy = runner.get_inference_policy(device=args.device)
         observations = wrapped.get_observations()
         initial_mae = 1000.0 * (env.target - env.surface).abs().mean((1, 2))
+        paired_info = {}
+        double = None
         if paired:
             # A different rasterizer must preserve the requested displacement after reset.
             with np.load(args.reset_bank, allow_pickle=False) as data:
                 n, h, w = env.target.shape
                 start = data["height"][:n].reshape(n, h, 2, w, 2).mean((2, 4))
                 change = torch.as_tensor(data["target"][:n] - start, device=env.device)
+                paired_info["case"] = data["case"][:n].tolist()
+                if "seed" in data:
+                    paired_info["bank_seed"] = int(data["seed"])
+                if "pattern" in data:
+                    pattern = data["pattern"][:n]
+                    paired_info["pattern"] = pattern.tolist()
+                    if np.any(pattern == 2):
+                        double = torch.as_tensor(np.flatnonzero(pattern == 2), device=env.device)
+                        first = torch.as_tensor(data["intermediate"][:n] - start, device=env.device)
+                        terminal = env.surface.clone()
             torch.testing.assert_close(env.target - env.surface, change, atol=1e-7, rtol=0)
         if args.shuffle_target:
             # Freeze the distractors for the whole trial, even if another world has already reset.
@@ -118,6 +157,9 @@ def main():
                 if args.shuffle_target:
                     observations["policy"][:, -cells:].copy_(distractors)
                 observations, _, dones, _ = wrapped.step(policy(observations) if policy else zero_actions)
+                if double is not None:
+                    # Budgeted worlds keep stepping after completion but never reset or report done twice.
+                    torch.where(dones.bool()[:, None, None], env.surface, terminal, out=terminal)
                 if policy is not None:
                     policy.reset(dones)
         records = env.episode_records()
@@ -128,6 +170,13 @@ def main():
         rows = {name: value[indices].cpu().tolist() for name, value in records.items()}
         rows["initial_error_mm"] = initial_mae.cpu().tolist()
         improvement = 1.0 - records["surface_error_mm"][indices] / initial_mae.clamp_min(0.01)
+        if paired:
+            successes = records["termination/success"][indices].bool().view(-1, 2)
+            paired_info.update(pairs=len(successes), pairs_solved=int(successes.all(dim=1).sum()))
+        if double is not None:
+            error = (env.target - terminal).abs()
+            torch.testing.assert_close(1000.0 * error.mean((1, 2)), records["surface_error_mm"][indices])
+            paired_info["two_pass"] = _region_progress(first[double], change[double], error[double], double)
     summary = {
         "task": task,
         "start": args.start,
@@ -143,6 +192,8 @@ def main():
         "mean_final_height_error_mm": sum(rows["surface_error_mm"]) / args.num_envs,
         "episodes_by_world": rows,
     }
+    if paired:
+        summary["paired"] = paired_info
     if args.checkpoint is not None:
         with args.checkpoint.open("rb") as stream:
             summary["checkpoint_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()

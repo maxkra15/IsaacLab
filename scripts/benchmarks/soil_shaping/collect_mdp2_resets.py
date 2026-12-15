@@ -54,7 +54,7 @@ def _capsule_gap(
         wp.atomic_min(margin, world, wp.max(bottom, 0.0) - height[world, row, column])
 
 
-def collect(game, samples, *, shared_hover=None, vary_start=False):
+def collect(game, samples, *, shared_hover=None, vary_start=False, pattern=0):
     """Save physical states along each path and pair them with its reached, settled surface."""
     short_flat = shared_hover is not None
     env = game.unwrapped
@@ -158,15 +158,37 @@ def collect(game, samples, *, shared_hover=None, vary_start=False):
         env.soil.previous_pose[:, 2] -= env._bed_floor_z
         intact = (env.surface - flat).abs().amax((1, 2)) < 0.00005
         snapshot(0)
-        from_cut = pose(hover[:, :2], ground - (0.007 + 0.009 * samples[:, 6:7]))
-        tip_end = from_cut[:, :2] + axis * (0.022 + 0.023 * samples[:, 5:6])
-        to_cut = pose(tip_end, from_cut[:, 2:])
-        move(approach, from_cut, 7)
-        move(from_cut, to_cut, 10)
-        above_end = pose(tip_end, ground + 0.042)
-        move(to_cut, above_end, 10)
-        before = env.surface.clone()
-        move(above_end, above_end, 10)
+
+        # Pair targets at an identical physical start. For two cuts, both
+        # demonstrations also share the entire first cut and change only the second.
+        def cut(approach, xy, heading, length, *, translate=False):
+            if translate:
+                above = pose(xy, ground + 0.020)
+                move(approach, above, 15)
+                approach = above
+            entry = pose(xy, ground - (0.007 + 0.009 * samples[:, 6:7]))
+            end = pose(xy + heading * length, entry[:, 2:])
+            move(approach, entry, 7)
+            move(entry, end, 10)
+            released = pose(end[:, :2], ground + 0.042)
+            move(end, released, 10)
+            before = env.surface.clone()
+            move(released, released, 10)
+            return released, before
+
+        angle = 2 * math.pi * samples[:, 1]
+        direction = torch.stack((angle.cos(), angle.sin()), dim=1)
+        length = 0.022 + 0.023 * samples[:, 5:6]
+        xy = hover[:, :2]
+        if pattern == 1:
+            xy = xy + direction * (0.010 + 0.060 * samples[:, 3:4])
+            length = length + 0.015 * samples[:, 4:5]
+        released, before = cut(approach, xy, direction if pattern == 2 else axis, length, translate=pattern == 1)
+        intermediate = env.surface.clone()
+        if pattern == 2:
+            perpendicular = torch.stack((-direction[:, 1], direction[:, 0]), dim=1)
+            xy = xy + (0.050 + 0.035 * samples[:, 3:4]) * perpendicular
+            _, before = cut(released, xy, axis, length, translate=True)
     else:
         above_start = pose(start, ground + 0.047)
         approach = pose(start, ground + 0.014)
@@ -213,6 +235,10 @@ def collect(game, samples, *, shared_hover=None, vary_start=False):
     )
     if short_flat:
         valid &= intact
+        if pattern == 2:
+            # Neither measured change alone should be sufficient for the full goal.
+            valid &= ~settled_surface_success(flat, target, intermediate)
+            valid &= ~settled_surface_success(flat, target, flat + (target - intermediate))
         valid &= valid[worlds ^ 1]
     bank = []
     commands = torch.stack(tape, dim=1)
@@ -241,6 +267,9 @@ def collect(game, samples, *, shared_hover=None, vary_start=False):
                 continuation=continuation.cpu().numpy(),
             )
         )
+        if short_flat:
+            bank[-1]["pattern"] = torch.full_like(rows, pattern).cpu().numpy()
+            bank[-1]["intermediate"] = (intermediate[rows] - env._bed_floor_z).cpu().numpy()
     return {name: np.concatenate([block[name] for block in bank]) for name in bank[0]}
 
 
@@ -254,7 +283,7 @@ def opposed_rows(cases):
     return order[slots]
 
 
-def qualify(bank, cfg, *, labels=False, short_flat=False):
+def qualify(bank, cfg, *, labels=False, short_flat=False, recovery_rollouts=0):
     """Replay reached goals, fixed joint holds, and opposed targets from matched flat starts."""
     robot, soil = mdp2.Entity("robot"), mdp2.Entity("soil")
     fields = {name: getattr(soil if name in ("height", "target") else robot, name) for name in _STATE_FIELDS}
@@ -279,18 +308,24 @@ def qualify(bank, cfg, *, labels=False, short_flat=False):
         tape = torch.as_tensor(bank["continuation"], device=device)
         horizon = int(env.max_episode_length)
 
-        def replay(indices, *, hold=False, wrong=False):
+        def replay(indices, *, hold=False, wrong=False, perturb=False):
             states.pin(indices + (n if wrong else 0))
             obs, _ = game.reset()
             q0 = actor.data.joint_pos.torch.clone()
             finished = torch.zeros(env.num_envs, dtype=torch.bool, device=device)
             steps = torch.zeros_like(finished, dtype=torch.int32)
             sequence = []
-            for tick in range(horizon):
+            noise = torch.zeros_like(q0) if perturb else None
+            for tick in range(min(horizon, tape.shape[1]) if perturb else horizon):
                 target = q0 if hold else tape[indices, min(tick, tape.shape[1] - 1)]
                 action = ((target - actor.data.joint_pos.torch) / 0.065).clamp(-1.0, 1.0)
                 if labels and not (hold or wrong) and tick % (1 if short_flat else 3) == 0:
-                    sequence.append((tick, obs["policy"].to(torch.float16), action.clone()))
+                    sequence.append((tick, obs["policy"].to(torch.float16), action.clone(), ~finished))
+                if perturb:
+                    # Disturb the command only after recording the corrective offset.
+                    # Correlated servo errors spread the data around the demonstrated path.
+                    noise.mul_(0.8).add_(torch.randn_like(action), alpha=0.014)
+                    action = (action + noise).clamp(-1.0, 1.0)
                 obs, _, terminated, time_out, _ = game.step(action)
                 steps.masked_fill_(~finished & terminated & env._success, tick + 1)
                 finished |= terminated | time_out
@@ -301,6 +336,9 @@ def qualify(bank, cfg, *, labels=False, short_flat=False):
             steps, sequence = replay(indices)
             hold, _ = replay(indices, hold=True)
             mismatch, _ = replay(indices, wrong=True) if short_flat else (torch.zeros_like(hold), None)
+            for _ in range(recovery_rollouts):
+                _, corrections = replay(indices, perturb=True)
+                sequence.extend(corrections)
             total = min(n - start, env.num_envs)
             completed[start : start + total] = steps[:total].cpu().numpy()
             held[start : start + total] = hold[:total].cpu().numpy() > 0
@@ -308,8 +346,8 @@ def qualify(bank, cfg, *, labels=False, short_flat=False):
             if labels:
                 good = (steps > 0) & (hold == 0) & (mismatch == 0)
                 good &= torch.arange(env.num_envs, device=device) < total
-                for tick, obs, action in sequence:
-                    keep = good & (tick < steps)
+                for tick, obs, action, active in sequence:
+                    keep = good & (tick < steps) & active
                     saved.append((obs[keep].cpu().numpy(), action[keep].cpu().numpy(), indices[keep].cpu().numpy()))
     print(
         f"Native replay reached {np.count_nonzero(completed)}/{n} candidates. "
@@ -329,11 +367,19 @@ def main():
     parser.add_argument("--behavior-output", type=Path, help="Save actor observations and measured joint actions.")
     parser.add_argument("--short-flat", action="store_true", help="Collect paired strokes from a shared flat start.")
     parser.add_argument("--vary-start", action="store_true", help="Include home and intermediate short-flat poses.")
+    parser.add_argument(
+        "--expand-goals", action="store_true", help="Cycle batches of centered, translated, and two-cut flat targets."
+    )
+    parser.add_argument("--recovery-rollouts", type=int, default=0, help="Perturbed replays per paired demonstration.")
     parser.add_argument("--worlds", type=int, default=128)
     parser.add_argument("--batches", type=int, default=4)
     parser.add_argument("--seed", type=int, default=421025)
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
+    if args.recovery_rollouts < 0 or (args.recovery_rollouts and not (args.behavior_output and args.short_flat)):
+        parser.error("--recovery-rollouts needs --short-flat and --behavior-output.")
+    if args.expand_goals and (not args.short_flat or args.candidates or args.batches < 3):
+        parser.error("--expand-goals needs at least three new --short-flat batches.")
     if args.vary_start and (not args.short_flat or args.candidates):
         parser.error("--vary-start applies only when collecting new --short-flat candidates.")
     if min(args.worlds, args.batches) < 1:
@@ -369,10 +415,26 @@ def main():
                     if args.short_flat:
                         draws = draws.repeat_interleave(2, dim=0)
                         draws[1::2, 2] = (draws[1::2, 2] + 0.5) % 1.0
-                    block = collect(game, draws, shared_hover=shared_hover, vary_start=args.vary_start)
+                    block = collect(
+                        game,
+                        draws,
+                        shared_hover=shared_hover,
+                        vary_start=args.vary_start,
+                        pattern=batch % 3 if args.expand_goals else 0,
+                    )
                     block["case"] += batch * args.worlds
                     batches.append(block)
+            if args.expand_goals:
+                width = max(block["continuation"].shape[1] for block in batches)
+                for block in batches:
+                    tape = block["continuation"]
+                    block["continuation"] = np.pad(tape, ((0, 0), (0, width - tape.shape[1]), (0, 0)), mode="edge")
             bank = {name: np.concatenate([block[name] for block in batches]) for name in batches[0]}
+            if args.expand_goals:
+                # Keep pairs adjacent while mixing patterns even in small evaluation prefixes.
+                pairs = np.random.default_rng(args.seed).permutation(len(bank["case"]) // 2)
+                order = (2 * pairs[:, None] + np.arange(2)).ravel()
+                bank = {name: value[order] for name, value in bank.items()}
         args.output.parent.mkdir(parents=True, exist_ok=True)
         if not args.capture_only:
             if len(bank["case"]) == 0:
@@ -382,7 +444,11 @@ def main():
             cfg.flat_state_file = str(args.flat_state)
             short_flat = bool(np.all(bank.get("family", 0) == 1))
             completed, held, wrong, behavior = qualify(
-                bank, cfg, labels=args.behavior_output is not None, short_flat=short_flat
+                bank,
+                cfg,
+                labels=args.behavior_output is not None,
+                short_flat=short_flat,
+                recovery_rollouts=args.recovery_rollouts,
             )
             late = completed[bank["stage"] == 2]
             print(f"Successful late replay control counts: {np.unique(late[late > 0], return_counts=True)}.")
@@ -393,7 +459,10 @@ def main():
             stage[(stage == 2) & (completed > 12)] = 1
             accepted &= (stage != 2) | (completed >= 3)
             if short_flat:
-                accepted &= (completed >= 15) & (completed <= 30)
+                # Each translation adds 15 controls, a complete first cut adds 37.
+                pattern = bank.get("pattern", np.zeros_like(stage))
+                offset = 15 * (pattern > 0) + 37 * (pattern == 2)
+                accepted &= (completed >= offset + 15) & (completed <= offset + 30)
                 accepted &= accepted[opposed_rows(bank["case"])]
                 if not accepted.any():
                     raise RuntimeError("No opposed short flat pairs passed their matched replay and control checks.")
@@ -414,6 +483,8 @@ def main():
                     seed=np.asarray(args.seed),
                 )
             bank = {name: value[accepted] for name, value in bank.items() if name != "continuation"}
+    if "pattern" in bank:
+        print(f"Centered, translated, two-cut counts: {np.bincount(bank['pattern'], minlength=3).tolist()}.")
     counts = np.bincount(bank["stage"], minlength=3)
     np.savez_compressed(
         args.output, **bank, flat_sha256=np.asarray(digest), bed_layout=layout, seed=np.asarray(args.seed)
