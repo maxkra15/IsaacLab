@@ -833,7 +833,7 @@ def test_episodes_that_restore_a_goal_are_credited_with_their_progress():
     """The outcome is read before the progress of the ended episode restarts, also when a goal is restored."""
     states = {
         "joint_pos": torch.tensor([[0.5], [-0.5]], device=DEVICE),
-        "goal": torch.tensor([1.5, 1.5], device=DEVICE),
+        "goal": torch.tensor([1.0, 0.0], device=DEVICE),
     }
     sampler = ResetStateSamplerCfg(history_length=8, scores=[BetaSamplingScoreCfg(target=1.0)])
     event = mdp2.Event(
@@ -844,7 +844,7 @@ def test_episodes_that_restore_a_goal_are_credited_with_their_progress():
     )
     task = mdp2.TaskCfg(
         commands={"goal": mdp2.Command(sample_goal)},
-        quantities={"success": mdp2.Quantity(positive, inputs={"joint_pos": robot.joint_pos})},
+        quantities={"success": mdp2.Quantity(mdp.value, inputs={"value": mdp2.commands.goal})},
         terminations={"end": mdp2.Termination(always, inputs={"joint_pos": robot.joint_pos}, time_out=True)},
         events={"reset": event},
         done=mdp2.quantities.success,
